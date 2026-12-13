@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Extensions — Lumen</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #F5F5F7;
+      --surface: rgba(255, 255, 255, 0.86);
+      --border: rgba(0, 0, 0, 0.08);
+      --text: #1D1D1F;
+      --muted: #6E6E73;
+      --accent: #007AFF;
+      --danger: #DC2626;
+      --radius: 14px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #1E1E1E;
+        --surface: rgba(44, 44, 46, 0.86);
+        --border: rgba(255, 255, 255, 0.10);
+        --text: #F5F5F7;
+        --muted: #98989D;
+        --accent: #0A84FF;
+        --danger: #F87171;
+      }
+    }
+
+    html[data-private="true"] {
+      --bg: #131533;
+      --surface: rgba(34, 38, 86, 0.88);
+      --border: rgba(165, 180, 252, 0.16);
+      --text: #EEF2FF;
+      --muted: #A5B4FC;
+      --accent: #A5B4FC;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      padding: 36px 24px 64px;
+    }
+    .page { max-width: 720px; margin: 0 auto; }
+    .head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 24px; flex-wrap: wrap; }
+    h1 { font-size: 28px; font-weight: 700; letter-spacing: -0.02em; margin: 0 0 6px; }
+    .subtitle { font-size: 13px; color: var(--muted); }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      margin-bottom: 18px;
+      backdrop-filter: blur(20px);
+    }
+    .card-title {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+    .install-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    input[type="text"] {
+      flex: 1;
+      min-width: 240px;
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: rgba(128, 128, 128, 0.10);
+      color: var(--text);
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+    }
+    input[type="text"]:focus { border-color: var(--accent); }
+    .btn {
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: rgba(128, 128, 128, 0.14);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      text-decoration: none;
+      gap: 6px;
+    }
+    .btn:hover { background: rgba(128, 128, 128, 0.24); }
+    .btn.primary { background: var(--accent); border-color: transparent; color: #FFFFFF; }
+    .btn.danger { color: var(--danger); border-color: rgba(220, 38, 38, 0.35); background: rgba(220, 38, 38, 0.10); }
+    .ext-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .ext-row:last-child { border-bottom: none; padding-bottom: 0; }
+    .ext-row:first-child { padding-top: 0; }
+    .ext-name { font-size: 14px; font-weight: 600; }
+    .ext-id { font-size: 11.5px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; margin-top: 2px; }
+    .ext-actions { display: flex; align-items: center; gap: 10px; }
+    .empty { font-size: 13px; color: var(--muted); padding: 12px 0; text-align: center; }
+    .status { font-size: 12px; color: var(--muted); margin-top: 10px; min-height: 16px; }
+    .status.err { color: var(--danger); }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <div class="head">
+      <div>
+        <h1>Edge Extensions</h1>
+        <div class="subtitle">Compatible with unpacked Microsoft Edge &amp; Chromium (Manifest V2/V3) extensions</div>
+      </div>
+      <a class="btn" href="https://microsoftedge.microsoft.com/addons" target="_blank" rel="noopener">Edge Add-ons Store</a>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Install from Edge Add-ons Store</div>
+      <form class="install-row" id="edge-form">
+        <input type="text" id="edge-input" placeholder="Edge Add-ons URL or 32-char Extension ID (e.g. odfafepnkmbhccpbejgmiehpchacaeak)" required spellcheck="false" />
+        <button type="submit" class="btn primary">Install from Store</button>
+      </form>
+      <div class="card-title" style="margin-top:16px">Load Unpacked Extension</div>
+      <form class="install-row" id="ext-form">
+        <input type="text" id="ext-path" placeholder="Extension folder path (containing manifest.json), e.g. C:\Extensions\uBlock" required spellcheck="false" />
+        <button type="submit" class="btn">Load Folder</button>
+      </form>
+      <div class="status" id="ext-status" aria-live="polite"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Installed Extensions</div>
+      <div id="ext-list"><div class="empty">Loading extensions…</div></div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const form = document.getElementById("ext-form");
+      const pathInput = document.getElementById("ext-path");
+      const statusEl = document.getElementById("ext-status");
+      const listEl = document.getElementById("ext-list");
+
+      function renderList(items, lastError) {
+        if (lastError) {
+          statusEl.textContent = lastError;
+          statusEl.className = "status err";
+        }
+        listEl.replaceChildren();
+        if (!Array.isArray(items) || items.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          empty.textContent = "No Edge extensions loaded in this profile yet.";
+          listEl.appendChild(empty);
+          return;
+        }
+        items.forEach((ext) => {
+          const row = document.createElement("div");
+          row.className = "ext-row";
+
+          const left = document.createElement("div");
+          const name = document.createElement("div");
+          name.className = "ext-name";
+          name.textContent = ext.name || ext.id;
+          const id = document.createElement("div");
+          id.className = "ext-id";
+          id.textContent = ext.id;
+          left.appendChild(name);
+          left.appendChild(id);
+
+          const actions = document.createElement("div");
+          actions.className = "ext-actions";
+
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.className = "btn";
+          toggle.textContent = ext.enabled ? "Enabled" : "Disabled";
+          toggle.addEventListener("click", async () => {
+            await fetch("/api/extensions/toggle", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: ext.id, enabled: !ext.enabled })
+            });
+          });
+
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "btn danger";
+          remove.textContent = "Remove";
+          remove.addEventListener("click", async () => {
+            await fetch("/api/extensions/remove", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: ext.id })
+            });
+          });
+
+          actions.appendChild(toggle);
+          actions.appendChild(remove);
+          row.appendChild(left);
+          row.appendChild(actions);
+          listEl.appendChild(row);
+        });
+      }
+
+      async function loadExtensions(sync) {
+        try {
+          const url = sync ? "/api/extensions?sync=1" : "/api/extensions";
+          const res = await fetch(url);
+          if (!res.ok) return;
+          const data = await res.json();
+          renderList(data.items || [], data.error || "");
+        } catch (_) {}
+      }
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const folderPath = pathInput.value.trim();
+        if (!folderPath) return;
+        statusEl.textContent = "Loading extension…";
+        statusEl.className = "status";
+        try {
+          const res = await fetch("/api/extensions/install", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: folderPath })
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            statusEl.textContent = data.error || "Failed to load extension";
+            statusEl.className = "status err";
+            return;
+          }
+          pathInput.value = "";
+          statusEl.textContent = "Requested extension load…";
+        } catch (_) {
+          statusEl.textContent = "Failed to load extension";
+          statusEl.className = "status err";
+        }
+      });
+
+      async function installFromEdge(idOrUrl) {
+        statusEl.textContent = "Downloading and unpacking Edge extension…";
+        statusEl.className = "status";
+        try {
+          const res = await fetch("/api/extensions/install-edge", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ target: idOrUrl })
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            statusEl.textContent = data.error || "Failed to install Edge extension";
+            statusEl.className = "status err";
+            return false;
+          }
+          statusEl.textContent = "Installing extension…";
+          return true;
+        } catch (_) {
+          statusEl.textContent = "Failed to install Edge extension";
+          statusEl.className = "status err";
+          return false;
+        }
+      }
+
+      document.getElementById("edge-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const input = document.getElementById("edge-input");
+        const val = input.value.trim();
+        if (!val) return;
+        if (await installFromEdge(val)) {
+          input.value = "";
+        }
+      });
+
+      window.__lumenRefreshExtensions = () => loadExtensions(false);
+      loadExtensions(true);
+
+      const pendingId = new URLSearchParams(location.search).get("install");
+      if (pendingId && /^[a-p]{32}$/i.test(pendingId)) {
+        history.replaceState(null, "", "/extensions");
+        installFromEdge(pendingId);
+      }
+    })();
+  </script>
+</body>
+</html>

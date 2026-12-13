@@ -562,6 +562,9 @@
           <svg viewBox="0 0 16 16"><path d="M4 2.5h8a1 1 0 0 1 1 1v10l-5-2.8L3 13.5v-10a1 1 0 0 1 1-1z"/></svg>
           <span class="dl-badge" id="bm-badge">0</span>
         </button>
+        <button class="bm-btn" id="btn-extensions" title="Extensions" aria-label="Extensions">
+          <svg viewBox="0 0 16 16"><path d="M6.2 3.2a1.4 1.4 0 1 1 2.8 0v1h2.5a1 1 0 0 1 1 1v2.5h-1a1.4 1.4 0 1 0 0 2.8h1V13a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5.2a1 1 0 0 1 1-1h2.7v-1z"/></svg>
+        </button>
       </div>
       <span class="pill-badge private" id="private-pill">Private</span>
       <button class="pill-badge" id="zoom-pill" title="Reset Zoom (Ctrl+0)" aria-label="Reset Zoom">100%</button>
@@ -586,6 +589,7 @@
       const dlBadge = document.getElementById("dl-badge");
       const btnBookmark = document.getElementById("btn-bookmark");
       const btnBookmarks = document.getElementById("btn-bookmarks");
+      const btnExtensions = document.getElementById("btn-extensions");
       const bmBadge = document.getElementById("bm-badge");
       const iconReload = document.getElementById("icon-reload");
       const iconStop = document.getElementById("icon-stop");
@@ -654,6 +658,7 @@
       btnDownloads.addEventListener("click", () => send({ type: "toggle_downloads_panel" }));
       btnBookmark.addEventListener("click", () => send({ type: "toggle_bookmark" }));
       btnBookmarks.addEventListener("click", () => send({ type: "open_bookmarks" }));
+      btnExtensions.addEventListener("click", () => send({ type: "open_extensions" }));
 
       addressInput.addEventListener("mousedown", () => {
         if (!isInputFocused) {

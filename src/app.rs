@@ -4,7 +4,7 @@ use crate::downloads::{
     is_executable_or_script, media_kind_and_mime, reveal_in_folder,
 };
 use crate::platform::{
-    BrowserShortcut, PageLifecycleCallbacks, PermissionPromptRequest, PlatformBackend,
+    BrowserShortcut, ExtensionInfo, PageLifecycleCallbacks, PermissionPromptRequest, PlatformBackend,
     PlatformDownloadEvent, SystemAccessibility, current_backend, file_icon_data_url,
     open_path_in_os,
 };
@@ -18,8 +18,9 @@ use crate::ui_bridge::{
     UpdateBannerPayload, WindowAction, parse_ui_command,
 };
 use crate::url_util::{
-    INTERNAL_BOOKMARKS_URL, INTERNAL_DOWNLOADS_URL, INTERNAL_HISTORY_URL, INTERNAL_NEWTAB_URL,
-    INTERNAL_SETTINGS_URL, SearchEngine, normalize_internal_url, resolve_omnibox_input,
+    INTERNAL_BOOKMARKS_URL, INTERNAL_DOWNLOADS_URL, INTERNAL_EXTENSIONS_URL, INTERNAL_HISTORY_URL,
+    INTERNAL_NEWTAB_URL, INTERNAL_SETTINGS_URL, SearchEngine, normalize_internal_url,
+    resolve_omnibox_input,
 };
 use crate::youtube;
 use serde::Deserialize;
@@ -53,6 +54,7 @@ const SETTINGS_HTML: &str = include_str!("assets/settings.html");
 const HISTORY_HTML: &str = include_str!("assets/history.html");
 const DOWNLOADS_HTML: &str = include_str!("assets/downloads.html");
 const BOOKMARKS_HTML: &str = include_str!("assets/bookmarks.html");
+const EXTENSIONS_HTML: &str = include_str!("assets/extensions.html");
 const LUMEN_ICON_RGBA: &[u8] = include_bytes!("assets/lumen-icon-64.rgba");
 const LUMEN_ICON_PNG: &[u8] = include_bytes!("assets/lumen-icon.png");
 const LUMEN_ICON_ICO: &[u8] = include_bytes!("assets/lumen.ico");
@@ -60,6 +62,10 @@ const LUMEN_ICON_ICO: &[u8] = include_bytes!("assets/lumen.ico");
 #[cfg(target_os = "windows")]
 const LOW_RESOURCE_BROWSER_ARGS: &str = "\
 --disable-features=msWebOOUI,msPdfOOUI,msEdgeShoppingAssist,msEdgeSidebarV2,Translate,OptimizationHints \
+--enable-gpu-rasterization \
+--enable-zero-copy \
+--ignore-gpu-blocklist \
+--enable-accelerated-2d-canvas \
 --disable-background-networking \
 --disable-component-update \
 --disable-domain-reliability \
@@ -144,7 +150,6 @@ enum AppEvent {
     ExternalOpen {
         urls: Vec<String>,
     },
-    PopupBlocked,
     FullscreenChanged {
         profile_id: String,
         tab_id: TabId,
@@ -173,6 +178,12 @@ enum AppEvent {
     SettingsUpdated(BrowserSettings),
     DownloadsChanged,
     BookmarksChanged,
+    ExtensionsSync,
+    ExtensionsInstall { path: String },
+    ExtensionsToggle { id: String, enabled: bool },
+    ExtensionsRemove { id: String },
+    ExtensionsUpdated(Result<Vec<ExtensionInfo>, String>),
+    ExtensionsOpDone(Result<(), String>),
     ClearBrowsingData,
     SwitchProfile {
         id: String,
@@ -390,6 +401,12 @@ struct ProfileRuntime {
     tabs: TabManager,
 }
 
+#[derive(Default)]
+struct ExtensionCacheState {
+    items: Vec<ExtensionInfo>,
+    last_error: Option<String>,
+}
+
 struct BrowserEnv {
     is_private: bool,
     profiles: Arc<Mutex<ProfileManager>>,
@@ -400,6 +417,7 @@ struct BrowserEnv {
     block_popups: Arc<AtomicBool>,
     downloads: Arc<Mutex<DownloadManager>>,
     adblock: Arc<AdblockService>,
+    extensions_cache: Arc<Mutex<ExtensionCacheState>>,
     proxy: EventLoopProxy<AppEvent>,
 }
 
@@ -472,10 +490,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let block_popups = Arc::new(AtomicBool::new(settings.block_popups));
 
     let adblock = Arc::new(AdblockService::new(adblock_data_dir()));
-    let adb_proxy = proxy.clone();
-    adblock.start_background_tasks(Arc::new(move || {
-        let _ = adb_proxy.send_event(AppEvent::AdblockUpdated);
-    }));
 
     let mut window_builder = WindowBuilder::new()
         .with_title(if is_private { "Lumen (Private)" } else { "Lumen" })
@@ -531,6 +545,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         block_popups,
         downloads: initial_downloads,
         adblock,
+        extensions_cache: Arc::new(Mutex::new(ExtensionCacheState::default())),
         proxy: proxy.clone(),
     };
 
@@ -583,6 +598,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let _ = overlay_wv.set_visible(false);
 
+    let adb_proxy = proxy.clone();
+    env.adblock.start_background_tasks(Arc::new(move || {
+        let _ = adb_proxy.send_event(AppEvent::AdblockUpdated);
+    }));
+
     if !is_private {
         start_instance_ipc_listener(&proxy);
     }
@@ -632,7 +652,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     platform.as_ref(),
                 );
                 push_all_ui(
-                    &window,
                     &tabs,
                     &ui_state,
                     &env,
@@ -664,7 +683,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 push_all_ui(
-                    &window,
                     &tabs,
                     &ui_state,
                     &env,
@@ -843,7 +861,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     update_window_title(&window, tabs.active_tab(), env.active_profile_display_name().as_deref());
                     push_all_ui(
-                        &window,
                         &tabs,
                         &ui_state,
                         &env,
@@ -957,7 +974,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         update_window_title(&window, tabs.active_tab(), env.active_profile_display_name().as_deref());
                     }
                     push_all_ui(
-                        &window,
                         &tabs,
                         &ui_state,
                         &env,
@@ -1029,7 +1045,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 AppEvent::AdblockUpdated => {
                     push_toolbar_state(
-                        &window,
                         &tabs,
                         &ui_state,
                         &env,
@@ -1089,7 +1104,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     persist_session(&env, &tabs);
                     update_window_title(&window, tabs.active_tab(), env.active_profile_display_name().as_deref());
                     push_all_ui(
-                        &window,
                         &tabs,
                         &ui_state,
                         &env,
@@ -1136,7 +1150,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             persist_session(&env, &tabs);
                             update_window_title(&window, tabs.active_tab(), env.active_profile_display_name().as_deref());
                             push_all_ui(
-                                &window,
                                 &tabs,
                                 &ui_state,
                                 &env,
@@ -1149,7 +1162,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                AppEvent::PopupBlocked => {}
                 AppEvent::FullscreenChanged {
                     profile_id,
                     tab_id,
@@ -1196,7 +1208,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     if is_curr && tabs.active_id() == tab_id {
                         push_all_ui(
-                            &window,
                             &tabs,
                             &ui_state,
                             &env,
@@ -1228,7 +1239,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if is_curr {
                         push_all_ui(
-                            &window,
                             &tabs,
                             &ui_state,
                             &env,
@@ -1282,7 +1292,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             schedule_ui_flush(&mut ui_state, &env.proxy);
                         } else {
                             push_toolbar_state(
-                                &window,
                                 &tabs,
                                 &ui_state,
                                 &env,
@@ -1296,7 +1305,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 AppEvent::DownloadsChanged => {
                     push_toolbar_state(
-                        &window,
                         &tabs,
                         &ui_state,
                         &env,
@@ -1308,7 +1316,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 AppEvent::BookmarksChanged => {
                     push_toolbar_state(
-                        &window,
                         &tabs,
                         &ui_state,
                         &env,
@@ -1317,6 +1324,79 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         platform.as_ref(),
                     );
                     refresh_bookmarks_tabs(&tabs);
+                }
+                AppEvent::ExtensionsSync => {
+                    if let Some(wv) = tabs.active_tab().webview.as_ref() {
+                        let p = env.proxy.clone();
+                        platform.list_extensions(
+                            wv,
+                            Box::new(move |res| {
+                                let _ = p.send_event(AppEvent::ExtensionsUpdated(res));
+                            }),
+                        );
+                    }
+                }
+                AppEvent::ExtensionsInstall { path } => {
+                    if let Some(wv) = tabs.active_tab().webview.as_ref() {
+                        let p = env.proxy.clone();
+                        platform.install_extension(
+                            wv,
+                            &path,
+                            Box::new(move |res| {
+                                let _ = p.send_event(AppEvent::ExtensionsOpDone(res.map(|_| ())));
+                            }),
+                        );
+                    }
+                }
+                AppEvent::ExtensionsToggle { id, enabled } => {
+                    if let Some(wv) = tabs.active_tab().webview.as_ref() {
+                        let p = env.proxy.clone();
+                        platform.set_extension_enabled(
+                            wv,
+                            &id,
+                            enabled,
+                            Box::new(move |res| {
+                                let _ = p.send_event(AppEvent::ExtensionsOpDone(res));
+                            }),
+                        );
+                    }
+                }
+                AppEvent::ExtensionsRemove { id } => {
+                    if let Some(wv) = tabs.active_tab().webview.as_ref() {
+                        let p = env.proxy.clone();
+                        platform.remove_extension(
+                            wv,
+                            &id,
+                            Box::new(move |res| {
+                                let _ = p.send_event(AppEvent::ExtensionsOpDone(res));
+                            }),
+                        );
+                    }
+                }
+                AppEvent::ExtensionsOpDone(res) => {
+                    if let Err(err) = res {
+                        if let Ok(mut g) = env.extensions_cache.lock() {
+                            g.last_error = Some(err);
+                        }
+                        refresh_extensions_tabs(&tabs);
+                    } else {
+                        if let Ok(mut g) = env.extensions_cache.lock() {
+                            g.last_error = None;
+                        }
+                        let _ = env.proxy.send_event(AppEvent::ExtensionsSync);
+                    }
+                }
+                AppEvent::ExtensionsUpdated(res) => {
+                    if let Ok(mut g) = env.extensions_cache.lock() {
+                        match res {
+                            Ok(items) => {
+                                g.items = items;
+                                g.last_error = None;
+                            }
+                            Err(err) => g.last_error = Some(err),
+                        }
+                    }
+                    refresh_extensions_tabs(&tabs);
                 }
                 AppEvent::PermissionRequest {
                     profile_id,
@@ -1375,7 +1455,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         platform.as_ref(),
                     );
                     push_all_ui(
-                        &window,
                         &tabs,
                         &ui_state,
                         &env,
@@ -1393,7 +1472,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         platform.clear_browsing_data(&toolbar_wv);
                     }
                     push_all_ui(
-                        &window,
                         &tabs,
                         &ui_state,
                         &env,
@@ -1638,7 +1716,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if ui_state.dirty_toolbar {
                         ui_state.dirty_toolbar = false;
                         push_toolbar_state(
-                            &window,
                             &tabs,
                             &ui_state,
                             &env,
@@ -1691,7 +1768,6 @@ fn handle_ui_command(
         UiCommand::Ready => {
             ui_state.last_toolbar_json.borrow_mut().clear();
             push_all_ui(
-                window,
                 tabs,
                 ui_state,
                 env,
@@ -1731,7 +1807,6 @@ fn handle_ui_command(
                 persist_session(env, tabs);
                 sync_overlay_visibility(window, ui_state, &env.settings, overlay_wv, platform);
                 push_all_ui(
-                    window,
                     tabs,
                     ui_state,
                     env,
@@ -1774,7 +1849,6 @@ fn handle_ui_command(
                 }
             }
             push_all_ui(
-                window,
                 tabs,
                 ui_state,
                 env,
@@ -1819,7 +1893,6 @@ fn handle_ui_command(
                 env.active_profile_display_name().as_deref(),
             );
             push_all_ui(
-                window,
                 tabs,
                 ui_state,
                 env,
@@ -1865,7 +1938,6 @@ fn handle_ui_command(
                 persist_session(env, tabs);
                 update_window_title(window, tabs.active_tab(), env.active_profile_display_name().as_deref());
                 push_all_ui(
-                    window,
                     tabs,
                     ui_state,
                     env,
@@ -1921,7 +1993,6 @@ fn handle_ui_command(
                 persist_session(env, tabs);
                 update_window_title(window, tabs.active_tab(), env.active_profile_display_name().as_deref());
                 push_all_ui(
-                    window,
                     tabs,
                     ui_state,
                     env,
@@ -1960,7 +2031,6 @@ fn handle_ui_command(
                 persist_session(env, tabs);
                 update_window_title(window, tabs.active_tab(), env.active_profile_display_name().as_deref());
                 push_all_ui(
-                    window,
                     tabs,
                     ui_state,
                     env,
@@ -2009,7 +2079,6 @@ fn handle_ui_command(
                 env.active_profile_display_name().as_deref(),
             );
             push_all_ui(
-                window,
                 tabs,
                 ui_state,
                 env,
@@ -2051,7 +2120,6 @@ fn handle_ui_command(
                 platform,
             );
             push_toolbar_state(
-                window,
                 tabs,
                 ui_state,
                 env,
@@ -2104,7 +2172,6 @@ fn handle_ui_command(
         UiCommand::SetShieldGlobal { enabled } => {
             env.adblock.set_global_enabled(enabled);
             push_all_ui(
-                window,
                 tabs,
                 ui_state,
                 env,
@@ -2121,7 +2188,6 @@ fn handle_ui_command(
             }
             env.adblock.set_site_enabled(host.trim(), enabled);
             push_all_ui(
-                window,
                 tabs,
                 ui_state,
                 env,
@@ -2169,7 +2235,6 @@ fn handle_ui_command(
             env.storage
                 .toggle_bookmark(&tab.url, &tab.title, tab.favicon.as_deref());
             push_toolbar_state(
-                window,
                 tabs,
                 ui_state,
                 env,
@@ -2204,7 +2269,7 @@ fn handle_ui_command(
             if let Some(item) = cancelled {
                 env.storage.upsert_download(&item);
             }
-            push_toolbar_state(window, tabs, ui_state, env, toolbar_wv, current_theme, platform);
+            push_toolbar_state(tabs, ui_state, env, toolbar_wv, current_theme, platform);
             push_overlay_state(tabs, ui_state, env, overlay_wv, current_theme, platform);
         }
         UiCommand::FindQuery { query, forward } => {
@@ -2229,7 +2294,6 @@ fn handle_ui_command(
         UiCommand::ZoomReset => {
             apply_zoom_action(
                 ZoomAction::Reset,
-                window,
                 tabs,
                 ui_state,
                 env,
@@ -2289,6 +2353,21 @@ fn handle_ui_command(
                 platform,
             );
         }
+        UiCommand::OpenExtensions => {
+            open_or_navigate_internal(
+                INTERNAL_EXTENSIONS_URL,
+                window,
+                web_context,
+                tabs,
+                ui_state,
+                env,
+                toolbar_wv,
+                sidebar_wv,
+                overlay_wv,
+                current_theme,
+                platform,
+            );
+        }
         UiCommand::OpenTabShield { id } => {
             if id != tabs.active_id() {
                 if let Some((prev_id, next_id)) = tabs.select_tab(id) {
@@ -2330,7 +2409,6 @@ fn handle_ui_command(
             }
             sync_overlay_visibility(window, ui_state, &env.settings, overlay_wv, platform);
             push_all_ui(
-                window,
                 tabs,
                 ui_state,
                 env,
@@ -2489,7 +2567,7 @@ fn handle_ui_command(
             }
             sync_overlay_visibility(window, ui_state, &env.settings, overlay_wv, platform);
             push_overlay_state(tabs, ui_state, env, overlay_wv, current_theme, platform);
-            push_toolbar_state(window, tabs, ui_state, env, toolbar_wv, current_theme, platform);
+            push_toolbar_state(tabs, ui_state, env, toolbar_wv, current_theme, platform);
         }
         UiCommand::SuggestionStep { delta } => {
             if let Some(items) = ui_state.suggestions.as_ref().filter(|v| !v.is_empty()) {
@@ -2577,10 +2655,8 @@ enum ZoomAction {
     Reset,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_zoom_action(
     action: ZoomAction,
-    window: &Window,
     tabs: &mut TabManager,
     ui_state: &AppUiState,
     env: &BrowserEnv,
@@ -2601,7 +2677,7 @@ fn apply_zoom_action(
     }
     let host = host_from_url(&tab.url);
     env.storage.set_site_zoom(&host, rounded);
-    push_toolbar_state(window, tabs, ui_state, env, toolbar_wv, current_theme, platform);
+    push_toolbar_state(tabs, ui_state, env, toolbar_wv, current_theme, platform);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2665,7 +2741,6 @@ fn open_or_navigate_internal(
     persist_session(env, tabs);
     update_window_title(window, tabs.active_tab(), env.active_profile_display_name().as_deref());
     push_all_ui(
-        window,
         tabs,
         ui_state,
         env,
@@ -2714,7 +2789,6 @@ fn handle_shortcut(
                 }
             }
             push_all_ui(
-                window,
                 tabs,
                 ui_state,
                 env,
@@ -2818,7 +2892,6 @@ fn handle_shortcut(
         }
         BrowserShortcut::ZoomIn => apply_zoom_action(
             ZoomAction::In,
-            window,
             tabs,
             ui_state,
             env,
@@ -2828,7 +2901,6 @@ fn handle_shortcut(
         ),
         BrowserShortcut::ZoomOut => apply_zoom_action(
             ZoomAction::Out,
-            window,
             tabs,
             ui_state,
             env,
@@ -2838,7 +2910,6 @@ fn handle_shortcut(
         ),
         BrowserShortcut::ZoomReset => apply_zoom_action(
             ZoomAction::Reset,
-            window,
             tabs,
             ui_state,
             env,
@@ -2926,7 +2997,6 @@ fn handle_shortcut(
                     env.active_profile_display_name().as_deref(),
                 );
                 push_all_ui(
-                    window,
                     tabs,
                     ui_state,
                     env,
@@ -2968,7 +3038,6 @@ fn handle_shortcut(
                     env.active_profile_display_name().as_deref(),
                 );
                 push_all_ui(
-                    window,
                     tabs,
                     ui_state,
                     env,
@@ -3011,7 +3080,6 @@ fn handle_shortcut(
                         env.active_profile_display_name().as_deref(),
                     );
                     push_all_ui(
-                        window,
                         tabs,
                         ui_state,
                         env,
@@ -3189,7 +3257,6 @@ fn switch_active_profile(
         env.active_profile_display_name().as_deref(),
     );
     push_all_ui(
-        window,
         tabs,
         ui_state,
         env,
@@ -3294,7 +3361,6 @@ fn close_tab_and_sync(
     persist_session(env, tabs);
     update_window_title(window, tabs.active_tab(), env.active_profile_display_name().as_deref());
     push_all_ui(
-        window,
         tabs,
         ui_state,
         env,
@@ -3434,7 +3500,9 @@ fn build_ui_webview(
 
     #[cfg(target_os = "windows")]
     {
-        builder = builder.with_additional_browser_args(LOW_RESOURCE_BROWSER_ARGS);
+        builder = builder
+            .with_additional_browser_args(LOW_RESOURCE_BROWSER_ARGS)
+            .with_browser_extensions_enabled(true);
     }
 
     let wv = builder.build_as_child(window)?;
@@ -3469,7 +3537,6 @@ fn create_page_webview(
     let fav_proxy = env.proxy.clone();
     let audio_proxy = env.proxy.clone();
     let newtab_proxy = env.proxy.clone();
-    let popup_proxy = env.proxy.clone();
     let fs_proxy = env.proxy.clone();
     let err_proxy = env.proxy.clone();
     let crash_proxy = env.proxy.clone();
@@ -3480,6 +3547,7 @@ fn create_page_webview(
     let proto_downloads = Arc::clone(&env.downloads);
     let proto_is_private = env.is_effective_private();
     let proto_profiles = Arc::clone(&env.profiles);
+    let proto_exts = Arc::clone(&env.extensions_cache);
     let proto_proxy = env.proxy.clone();
     let pid_load = env.active_profile_id.clone();
     let pid_title = env.active_profile_id.clone();
@@ -3498,7 +3566,8 @@ fn create_page_webview(
     {
         builder = builder
             .with_theme(to_wry_theme(theme))
-            .with_additional_browser_args(LOW_RESOURCE_BROWSER_ARGS);
+            .with_additional_browser_args(LOW_RESOURCE_BROWSER_ARGS)
+            .with_browser_extensions_enabled(true);
         if let Some(pname) = env.active_profile_webview_name() {
             builder = builder.with_profile_name(pname);
         }
@@ -3512,6 +3581,7 @@ fn create_page_webview(
                 &proto_downloads,
                 proto_is_private,
                 &proto_profiles,
+                &proto_exts,
                 &proto_proxy,
             )
         })
@@ -3577,9 +3647,6 @@ fn create_page_webview(
                 profile_id: pid_newtab.clone(),
                 url,
             });
-        }),
-        on_popup_blocked: Box::new(move || {
-            let _ = popup_proxy.send_event(AppEvent::PopupBlocked);
         }),
         on_fullscreen_changed: Box::new(move |fullscreen| {
             let _ = fs_proxy.send_event(AppEvent::FullscreenChanged {
@@ -3728,6 +3795,7 @@ fn serve_internal_page(
     downloads: &Arc<Mutex<DownloadManager>>,
     is_private: bool,
     profiles: &Arc<Mutex<ProfileManager>>,
+    extensions_cache: &Arc<Mutex<ExtensionCacheState>>,
     proxy: &EventLoopProxy<AppEvent>,
 ) -> Response<Cow<'static, [u8]>> {
     if !req
@@ -3905,6 +3973,120 @@ fn serve_internal_page(
     if path == "/api/clear-data" && method == Method::POST {
         storage.clear_history();
         let _ = proxy.send_event(AppEvent::ClearBrowsingData);
+        return json_response(200, br#"{"ok":true}"#.to_vec());
+    }
+
+    if path == "/api/version" && method == Method::GET {
+        let v = crate::updater::CURRENT_VERSION;
+        let exempt = crate::updater::is_unreleased_or_demo_version(v);
+        let bytes = serde_json::json!({
+            "version": v,
+            "autoUpdateExempt": exempt,
+        })
+        .to_string()
+        .into_bytes();
+        return json_response(200, bytes);
+    }
+
+    if path == "/api/extensions" && method == Method::GET {
+        if req
+            .uri()
+            .query()
+            .is_some_and(|qs| qs.contains("sync=1"))
+        {
+            let _ = proxy.send_event(AppEvent::ExtensionsSync);
+        }
+        let (items, error) = extensions_cache
+            .lock()
+            .map(|g| (g.items.clone(), g.last_error.clone()))
+            .unwrap_or_default();
+        let bytes = serde_json::json!({ "items": items, "error": error })
+            .to_string()
+            .into_bytes();
+        return json_response(200, bytes);
+    }
+
+    if path == "/api/extensions/install" && method == Method::POST {
+        #[derive(Deserialize)]
+        struct InstallReq {
+            path: String,
+        }
+        if req.body().len() > 4096 {
+            return json_response(413, br#"{"ok":false,"error":"payload too large"}"#.to_vec());
+        }
+        let Ok(parsed) = serde_json::from_slice::<InstallReq>(req.body()) else {
+            return json_response(400, br#"{"ok":false,"error":"invalid json"}"#.to_vec());
+        };
+        let p = parsed.path.trim().trim_matches('"').to_string();
+        if p.is_empty() || p.len() > 1024 {
+            return json_response(400, br#"{"ok":false,"error":"invalid path"}"#.to_vec());
+        }
+        let _ = proxy.send_event(AppEvent::ExtensionsInstall { path: p });
+        return json_response(200, br#"{"ok":true}"#.to_vec());
+    }
+
+    if path == "/api/extensions/install-edge" && method == Method::POST {
+        #[derive(Deserialize)]
+        struct InstallEdgeReq {
+            target: String,
+        }
+        if req.body().len() > 4096 {
+            return json_response(413, br#"{"ok":false,"error":"payload too large"}"#.to_vec());
+        }
+        let Ok(parsed) = serde_json::from_slice::<InstallEdgeReq>(req.body()) else {
+            return json_response(400, br#"{"ok":false,"error":"invalid json"}"#.to_vec());
+        };
+        let Some(ext_id) = extract_edge_extension_id(&parsed.target) else {
+            return json_response(
+                400,
+                br#"{"ok":false,"error":"Enter a valid Edge Add-ons URL or 32-character extension ID"}"#.to_vec(),
+            );
+        };
+        let p = proxy.clone();
+        std::thread::spawn(move || match download_and_unpack_edge_crx(&ext_id) {
+            Ok(dir) => {
+                let _ = p.send_event(AppEvent::ExtensionsInstall {
+                    path: dir.to_string_lossy().into_owned(),
+                });
+            }
+            Err(err) => {
+                let _ = p.send_event(AppEvent::ExtensionsOpDone(Err(err)));
+            }
+        });
+        return json_response(200, br#"{"ok":true}"#.to_vec());
+    }
+
+    if path == "/api/extensions/toggle" && method == Method::POST {
+        #[derive(Deserialize)]
+        struct ToggleReq {
+            id: String,
+            enabled: bool,
+        }
+        let Ok(parsed) = serde_json::from_slice::<ToggleReq>(req.body()) else {
+            return json_response(400, br#"{"ok":false,"error":"invalid json"}"#.to_vec());
+        };
+        if parsed.id.trim().is_empty() {
+            return json_response(400, br#"{"ok":false,"error":"missing id"}"#.to_vec());
+        }
+        let _ = proxy.send_event(AppEvent::ExtensionsToggle {
+            id: parsed.id,
+            enabled: parsed.enabled,
+        });
+        return json_response(200, br#"{"ok":true}"#.to_vec());
+    }
+
+    if path == "/api/extensions/remove" && method == Method::POST {
+        #[derive(Deserialize)]
+        struct RemoveReq {
+            id: String,
+        }
+        let Ok(parsed) = serde_json::from_slice::<RemoveReq>(req.body()) else {
+            return json_response(400, br#"{"ok":false,"error":"invalid json"}"#.to_vec());
+        };
+        if parsed.id.trim().is_empty() {
+            return json_response(400, br#"{"ok":false,"error":"missing id"}"#.to_vec());
+        }
+        let _ = proxy.send_event(AppEvent::ExtensionsRemove { id: parsed.id });
         return json_response(200, br#"{"ok":true}"#.to_vec());
     }
 
@@ -4297,6 +4479,7 @@ fn serve_internal_page(
         (true, "/history") => (200, HISTORY_HTML),
         (true, "/downloads") => (200, DOWNLOADS_HTML),
         (true, "/bookmarks") => (200, BOOKMARKS_HTML),
+        (true, "/extensions") => (200, EXTENSIONS_HTML),
         _ => (
             404,
             "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"></head><body><h2>404 - Page Not Found</h2></body></html>",
@@ -4509,7 +4692,6 @@ fn sync_all_bounds(
 
 #[allow(clippy::too_many_arguments)]
 fn push_all_ui(
-    window: &Window,
     tabs: &TabManager,
     ui_state: &AppUiState,
     env: &BrowserEnv,
@@ -4519,13 +4701,12 @@ fn push_all_ui(
     theme: Theme,
     platform: &dyn PlatformBackend,
 ) {
-    push_toolbar_state(window, tabs, ui_state, env, toolbar_wv, theme, platform);
+    push_toolbar_state(tabs, ui_state, env, toolbar_wv, theme, platform);
     push_sidebar_state(tabs, ui_state, env, sidebar_wv, theme, platform);
     push_overlay_state(tabs, ui_state, env, overlay_wv, theme, platform);
 }
 
 fn push_toolbar_state(
-    window: &Window,
     tabs: &TabManager,
     ui_state: &AppUiState,
     env: &BrowserEnv,
@@ -4536,7 +4717,6 @@ fn push_toolbar_state(
     let tab = tabs.active_tab();
     let (display_url, is_new_tab) = tab.display_url();
     let acc = resolve_accessibility(platform, &env.settings);
-    let host = host_from_url(&tab.url);
     let profile_name = env
         .profiles
         .lock()
@@ -4550,15 +4730,6 @@ fn push_toolbar_state(
         can_go_back: tab.can_go_back,
         can_go_forward: tab.can_go_forward,
         is_secure: tab.is_secure(),
-        is_maximized: window.is_maximized(),
-        sidebar_expanded: ui_state.is_sidebar_expanded(tabs),
-        shield_active: env.adblock.is_enabled_for_host(&host),
-        blocked_count: if platform.supports_request_counting() {
-            Some(tab.blocked_count)
-        } else {
-            None
-        },
-        has_downloads: env.downloads.lock().map(|d| !d.items().is_empty()).unwrap_or(false),
         download_count: env.downloads.lock().map(|d| d.items().len()).unwrap_or(0),
         downloading_active: env.downloads.lock().map(|d| d.has_active()).unwrap_or(false),
         is_bookmarked: env.storage.is_bookmarked(&tab.url),
@@ -4603,7 +4774,6 @@ fn push_sidebar_state(
     let state = SidebarState {
         tabs: snapshots,
         expanded: ui_state.is_sidebar_expanded(tabs),
-        can_reopen_closed: tabs.can_reopen_closed(),
         is_private: env.is_effective_private(),
         theme: theme_str(theme),
         reduce_motion: acc.reduce_motion,
@@ -4674,7 +4844,6 @@ fn push_overlay_state(
 
     let profile_wheel = if ui_state.profile_wheel_open {
         env.profiles.lock().ok().map(|mgr| ProfileWheelPayload {
-            hold_mode: false,
             active_id: env.active_profile_id.clone(),
             profiles: mgr
                 .profiles()
@@ -5242,6 +5411,18 @@ fn refresh_bookmarks_tabs(tabs: &TabManager) {
     }
 }
 
+fn refresh_extensions_tabs(tabs: &TabManager) {
+    for tab in tabs.tabs() {
+        if normalize_internal_url(&tab.url) == INTERNAL_EXTENSIONS_URL
+            && let Some(wv) = tab.webview.as_ref()
+        {
+            let _ = wv.evaluate_script(
+                "window.__lumenRefreshExtensions && window.__lumenRefreshExtensions();",
+            );
+        }
+    }
+}
+
 fn cached_download_cover(
     path: &Path,
     media_kind: &str,
@@ -5309,6 +5490,142 @@ fn parse_http_range_spec(range_str: &str, total_len: u64) -> Result<(u64, u64), 
         parsed_e.min(max_end)
     };
     Ok((s, e))
+}
+
+fn is_crx_id_segment(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'a'..=b'p' | b'A'..=b'P'))
+}
+
+fn extract_edge_extension_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_crx_id_segment(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "microsoftedge.microsoft.com" && host != "chromewebstore.google.com" {
+        return None;
+    }
+    parsed
+        .path_segments()?
+        .find(|seg| is_crx_id_segment(seg))
+        .map(|s| s.to_ascii_lowercase())
+}
+
+fn download_and_unpack_edge_crx(ext_id: &str) -> Result<PathBuf, String> {
+    let url = format!(
+        "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&prod=edgecrx&prodchannel=&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
+    );
+    let agent = build_suggestions_agent();
+    let mut resp = agent
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
+        .call()
+        .map_err(|e| format!("Edge store download failed: {e}"))?;
+    let mut bytes = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(64 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Edge CRX read failed: {e}"))?;
+
+    let dest = app_data_root().join("extensions").join(ext_id);
+    if dest.exists() {
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+    std::fs::create_dir_all(&dest).map_err(|e| format!("Extensions dir error: {e}"))?;
+    unpack_crx_zip_to_dir(&bytes, &dest)?;
+    if !dest.join("manifest.json").is_file() {
+        return Err("Downloaded package did not contain manifest.json".to_string());
+    }
+    Ok(dest)
+}
+
+fn unpack_crx_zip_to_dir(crx: &[u8], dest_dir: &Path) -> Result<(), String> {
+    let zip_start = if crx.starts_with(b"Cr24") && crx.len() >= 12 {
+        let ver = u32::from_le_bytes([crx[4], crx[5], crx[6], crx[7]]);
+        if ver == 3 {
+            let hdr_len = u32::from_le_bytes([crx[8], crx[9], crx[10], crx[11]]) as usize;
+            12usize.saturating_add(hdr_len)
+        } else {
+            crx.windows(4)
+                .position(|w| w == b"PK\x03\x04")
+                .ok_or_else(|| "Invalid CRX archive".to_string())?
+        }
+    } else {
+        crx.windows(4)
+            .position(|w| w == b"PK\x03\x04")
+            .ok_or_else(|| "Invalid CRX/ZIP archive".to_string())?
+    };
+
+    let zip = crx.get(zip_start..).ok_or_else(|| "Truncated CRX archive".to_string())?;
+    let eocd_min = zip.len().saturating_sub(65_557);
+    let eocd_pos = zip[eocd_min..]
+        .windows(4)
+        .rposition(|w| w == b"PK\x05\x06")
+        .map(|p| eocd_min + p)
+        .ok_or_else(|| "ZIP central directory missing".to_string())?;
+    if eocd_pos + 22 > zip.len() {
+        return Err("Truncated ZIP EOCD".to_string());
+    }
+    let cd_size = u32::from_le_bytes([zip[eocd_pos + 12], zip[eocd_pos + 13], zip[eocd_pos + 14], zip[eocd_pos + 15]]) as usize;
+    let cd_off = u32::from_le_bytes([zip[eocd_pos + 16], zip[eocd_pos + 17], zip[eocd_pos + 18], zip[eocd_pos + 19]]) as usize;
+    let cd_end = cd_off.checked_add(cd_size).filter(|&end| end <= zip.len()).ok_or_else(|| "Invalid ZIP central directory bounds".to_string())?;
+
+    let mut pos = cd_off;
+    while pos + 46 <= cd_end {
+        if &zip[pos..pos + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = u16::from_le_bytes([zip[pos + 10], zip[pos + 11]]);
+        let comp_size = u32::from_le_bytes([zip[pos + 20], zip[pos + 21], zip[pos + 22], zip[pos + 23]]) as usize;
+        let name_len = u16::from_le_bytes([zip[pos + 28], zip[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([zip[pos + 30], zip[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([zip[pos + 32], zip[pos + 33]]) as usize;
+        let local_off = u32::from_le_bytes([zip[pos + 42], zip[pos + 43], zip[pos + 44], zip[pos + 45]]) as usize;
+        let name_start = pos + 46;
+        let next_pos = name_start + name_len + extra_len + comment_len;
+        if next_pos > cd_end {
+            return Err("Truncated ZIP entry".to_string());
+        }
+        let raw_name = std::str::from_utf8(&zip[name_start..name_start + name_len]).unwrap_or("");
+        pos = next_pos;
+
+        if raw_name.is_empty() || raw_name.ends_with('/') {
+            continue;
+        }
+        let rel = Path::new(raw_name);
+        if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))) {
+            continue;
+        }
+        if local_off + 30 > zip.len() || &zip[local_off..local_off + 4] != b"PK\x03\x04" {
+            return Err("Invalid local ZIP header".to_string());
+        }
+        let l_name_len = u16::from_le_bytes([zip[local_off + 26], zip[local_off + 27]]) as usize;
+        let l_extra_len = u16::from_le_bytes([zip[local_off + 28], zip[local_off + 29]]) as usize;
+        let data_start = local_off + 30 + l_name_len + l_extra_len;
+        let data_end = data_start.checked_add(comp_size).filter(|&e| e <= zip.len()).ok_or_else(|| "Invalid ZIP payload bounds".to_string())?;
+        let payload = &zip[data_start..data_end];
+
+        let out_bytes = match method {
+            0 => payload.to_vec(),
+            8 => {
+                let dec = flate2::read::DeflateDecoder::new(payload);
+                let mut buf = Vec::new();
+                dec.take(32 * 1024 * 1024)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("Deflate unpack error: {e}"))?;
+                buf
+            }
+            _ => return Err(format!("Unsupported ZIP compression method: {method}")),
+        };
+        let out_path = dest_dir.join(rel);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Unpack mkdir error: {e}"))?;
+        }
+        std::fs::write(&out_path, &out_bytes).map_err(|e| format!("Unpack write error: {e}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5426,5 +5743,21 @@ mod tests {
         assert!(!bad_err.contains("href=\"javascript:alert(1)\""));
         let good_err = render_error_html("https://example.com", "timeout");
         assert!(good_err.contains("href=\"https://example.com\""));
+    }
+
+    #[test]
+    fn extracts_edge_extension_id_from_url_or_bare_id() {
+        assert_eq!(
+            extract_edge_extension_id("odfafepnkmbhccpbejgmiehpchacaeak"),
+            Some("odfafepnkmbhccpbejgmiehpchacaeak".to_string())
+        );
+        assert_eq!(
+            extract_edge_extension_id(
+                "https://microsoftedge.microsoft.com/addons/detail/ublock-origin/ODFAFEPNKMBHCCPBEJGMIEHPCHACAEAK?hl=en-US"
+            ),
+            Some("odfafepnkmbhccpbejgmiehpchacaeak".to_string())
+        );
+        assert_eq!(extract_edge_extension_id("https://evil.example/abc"), None);
+        assert_eq!(extract_edge_extension_id("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), None);
     }
 }

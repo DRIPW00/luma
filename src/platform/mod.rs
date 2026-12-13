@@ -1,6 +1,7 @@
 use crate::adblock::AdblockService;
 use crate::downloads::{DownloadId, DownloadItem, DownloadStatus};
 use crate::storage::StorageService;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 use tao::window::{Theme, Window};
@@ -9,11 +10,19 @@ use wry::WebView;
 #[cfg(target_os = "windows")]
 mod windows;
 
-/// System-level accessibility preferences that affect UI animations and translucency.
+/// Accessibility preferences that affect UI animations and translucency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemAccessibility {
     pub reduce_motion: bool,
     pub reduce_transparency: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionInfo {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
 }
 
 /// Global keyboard shortcuts intercepted from WebViews and dispatched to the app loop.
@@ -67,7 +76,6 @@ pub struct PageLifecycleCallbacks {
     pub on_favicon: Box<dyn Fn(Option<String>) + Send + Sync>,
     pub on_audio_changed: Box<dyn Fn(bool) + Send + Sync>,
     pub on_open_in_new_tab: Box<dyn Fn(String) + Send + Sync>,
-    pub on_popup_blocked: Box<dyn Fn() + Send + Sync>,
     pub on_fullscreen_changed: Box<dyn Fn(bool) + Send + Sync>,
     pub on_navigation_error: Box<dyn Fn(String, String) + Send + Sync>,
     pub on_process_failed: Box<dyn Fn(String) + Send + Sync>,
@@ -94,6 +102,30 @@ pub trait PlatformBackend {
     fn set_low_memory_mode(&self, webview: &WebView, low: bool);
     fn set_suspended(&self, webview: &WebView, suspended: bool);
     fn trim_process_memory(&self);
+    fn list_extensions(
+        &self,
+        webview: &WebView,
+        on_done: Box<dyn FnOnce(Result<Vec<ExtensionInfo>, String>) + Send>,
+    );
+    fn install_extension(
+        &self,
+        webview: &WebView,
+        folder_path: &str,
+        on_done: Box<dyn FnOnce(Result<ExtensionInfo, String>) + Send>,
+    );
+    fn set_extension_enabled(
+        &self,
+        webview: &WebView,
+        id: &str,
+        enabled: bool,
+        on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
+    );
+    fn remove_extension(
+        &self,
+        webview: &WebView,
+        id: &str,
+        on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
+    );
 
     fn install_shortcuts(
         &self,

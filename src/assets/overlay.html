@@ -1765,12 +1765,6 @@
         pwCreateForm.classList.remove("open");
       });
 
-      window.__lumenCommitProfileWheel = function () {
-        if (profileWheel.classList.contains("open")) {
-          pwCommitIndex(pwNearestIdx());
-        }
-      };
-
       function renderProfileWheel(pw) {
         if (!pw) {
           pwData = null;

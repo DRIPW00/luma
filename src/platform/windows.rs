@@ -1,5 +1,5 @@
 use super::{
-    BrowserShortcut, PageLifecycleCallbacks, PermissionPromptRequest, PlatformBackend,
+    BrowserShortcut, ExtensionInfo, PageLifecycleCallbacks, PermissionPromptRequest, PlatformBackend,
     PlatformDownloadEvent, SystemAccessibility,
 };
 use crate::adblock::{AdblockService, NetworkDecision, host_from_url, normalize_host};
@@ -36,20 +36,24 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2, ICoreWebView2_4,
-    ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_15, ICoreWebView2_22,
-    ICoreWebView2_3, ICoreWebView2_19, ICoreWebView2Deferral, ICoreWebView2DownloadOperation,
-    ICoreWebView2Environment9, ICoreWebView2PermissionRequestedEventArgs,
+    ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_22,
+    ICoreWebView2_3, ICoreWebView2_19, ICoreWebView2BrowserExtension, ICoreWebView2Deferral,
+    ICoreWebView2DownloadOperation, ICoreWebView2Environment9,
+    ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Profile7, ICoreWebView2Settings2,
     ICoreWebView2Settings4, ICoreWebView2Settings6,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
     BytesReceivedChangedEventHandler, ContainsFullScreenElementChangedEventHandler,
     ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
     DownloadStartingEventHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, StateChangedEventHandler,
-    TrySuspendCompletedHandler, WebResourceRequestedEventHandler, take_pwstr,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
+    StateChangedEventHandler, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
+    take_pwstr,
 };
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
 use windows::Win32::Graphics::Dwm::{
@@ -388,6 +392,101 @@ impl PlatformBackend for WindowsBackend {
         }
     }
 
+    fn list_extensions(
+        &self,
+        webview: &WebView,
+        on_done: Box<dyn FnOnce(Result<Vec<ExtensionInfo>, String>) + Send>,
+    ) {
+        let Some(profile) = profile7_from_webview(webview) else {
+            on_done(Err("WebView2 profile extensions API unavailable".to_string()));
+            return;
+        };
+        let cb = Arc::new(Mutex::new(Some(on_done)));
+        let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+            let res = if let Err(e) = hr {
+                Err(format!("GetBrowserExtensions failed: {e}"))
+            } else if let Some(list) = list {
+                let mut count = 0u32;
+                let _ = unsafe { list.Count(&mut count) };
+                let mut items = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
+                        items.push(read_extension_info(&ext));
+                    }
+                }
+                Ok(items)
+            } else {
+                Ok(Vec::new())
+            };
+            if let Ok(mut g) = cb.lock()
+                && let Some(f) = g.take()
+            {
+                f(res);
+            }
+            Ok(())
+        }));
+        if let Err(e) = unsafe { profile.GetBrowserExtensions(&handler) } {
+            eprintln!("[Lumen Extensions] GetBrowserExtensions error: {e}");
+        }
+    }
+
+    fn install_extension(
+        &self,
+        webview: &WebView,
+        folder_path: &str,
+        on_done: Box<dyn FnOnce(Result<ExtensionInfo, String>) + Send>,
+    ) {
+        let folder = folder_path.trim().trim_matches('"');
+        let p = Path::new(folder);
+        if !p.is_dir() || !p.join("manifest.json").is_file() {
+            on_done(Err("Folder must be an unpacked Edge/Chrome extension containing manifest.json".to_string()));
+            return;
+        }
+        let Some(profile) = profile7_from_webview(webview) else {
+            on_done(Err("WebView2 profile extensions API unavailable".to_string()));
+            return;
+        };
+        let folder_h = HSTRING::from(folder);
+        let cb = Arc::new(Mutex::new(Some(on_done)));
+        let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
+            let res = if let Err(e) = hr {
+                Err(format!("Failed to load extension: {e}"))
+            } else if let Some(ext) = ext {
+                Ok(read_extension_info(&ext))
+            } else {
+                Err("No extension handle returned".to_string())
+            };
+            if let Ok(mut g) = cb.lock()
+                && let Some(f) = g.take()
+            {
+                f(res);
+            }
+            Ok(())
+        }));
+        if let Err(e) = unsafe { profile.AddBrowserExtension(&folder_h, &handler) } {
+            eprintln!("[Lumen Extensions] AddBrowserExtension error: {e}");
+        }
+    }
+
+    fn set_extension_enabled(
+        &self,
+        webview: &WebView,
+        id: &str,
+        enabled: bool,
+        on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) {
+        mutate_extension_by_id(webview, id, ExtensionAction::Enable(enabled), on_done);
+    }
+
+    fn remove_extension(
+        &self,
+        webview: &WebView,
+        id: &str,
+        on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) {
+        mutate_extension_by_id(webview, id, ExtensionAction::Remove, on_done);
+    }
+
     fn install_shortcuts(
         &self,
         webview: &WebView,
@@ -493,6 +592,22 @@ impl PlatformBackend for WindowsBackend {
     ) -> Result<(), String> {
         let core = webview.webview();
         let env = webview.environment();
+
+        if let Ok(settings) = unsafe { core.Settings() }
+            && let Ok(s2) = settings.cast::<ICoreWebView2Settings2>()
+        {
+            let mut ua_pwstr = PWSTR::null();
+            if unsafe { s2.UserAgent(&mut ua_pwstr) }.is_ok() {
+                let ua = take_pwstr(ua_pwstr);
+                if ua.contains("WebView2") {
+                    let clean_ua = ua.replace("WebView2", "");
+                    let h = HSTRING::from(clean_ua);
+                    unsafe {
+                        let _ = s2.SetUserAgent(&h);
+                    }
+                }
+            }
+        }
 
         // 1. Audio state observer
         if let Ok(wv8) = core.cast::<ICoreWebView2_8>() {
@@ -617,7 +732,6 @@ impl PlatformBackend for WindowsBackend {
         // 5. NewWindowRequested: popup blocking & opening clicked links as new tabs
         {
             let new_tab_win = Arc::clone(&new_tab_cb);
-            let popup_cb = Arc::new(callbacks.on_popup_blocked);
             let handler = NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
                 let Some(args) = args else {
                     return Ok(());
@@ -634,7 +748,6 @@ impl PlatformBackend for WindowsBackend {
                             || lower_uri.starts_with("https://mail.google.com/");
                         if !allow_auth_popup {
                             args.SetHandled(true)?;
-                            popup_cb();
                             return Ok(());
                         }
                     }
@@ -986,6 +1099,20 @@ impl PlatformBackend for WindowsBackend {
                     };
 
                     let referer = unsafe { request.Headers() }.ok().and_then(|headers| {
+                        let req_host = host_from_url(&url);
+                        if req_host == "microsoftedge.microsoft.com" || req_host == "edge.microsoft.com" {
+                            let mut ch = PWSTR::null();
+                            if unsafe { headers.GetHeader(w!("Sec-CH-UA"), &mut ch) }.is_ok() {
+                                let val = take_pwstr(ch);
+                                if val.contains("Microsoft Edge WebView2") {
+                                    let fixed = val.replace("Microsoft Edge WebView2", "Microsoft Edge");
+                                    let fh = HSTRING::from(fixed);
+                                    unsafe {
+                                        let _ = headers.SetHeader(w!("Sec-CH-UA"), &fh);
+                                    }
+                                }
+                            }
+                        }
                         let mut val = PWSTR::null();
                         unsafe { headers.GetHeader(w!("Referer"), &mut val) }
                             .ok()
@@ -1305,6 +1432,12 @@ fn refresh_document_start_script(
         }
         script_for_frame.push_str(&youtube::build_youtube_document_start_script());
     }
+    if frame_host == "microsoftedge.microsoft.com" {
+        if !script_for_frame.is_empty() {
+            script_for_frame.push('\n');
+        }
+        script_for_frame.push_str(EDGE_ADDONS_COMPAT_JS);
+    }
 
     let (combined, seq) = {
         let Ok(mut guard) = cache.lock() else {
@@ -1436,6 +1569,172 @@ fn read_istream_bytes_exact(stream: &IStream, max_bytes: usize) -> Option<Vec<u8
         out.extend_from_slice(&buf[..read as usize]);
     }
     Some(out)
+}
+
+fn profile7_from_webview(webview: &WebView) -> Option<ICoreWebView2Profile7> {
+    let wv13 = webview.webview().cast::<ICoreWebView2_13>().ok()?;
+    let profile = unsafe { wv13.Profile() }.ok()?;
+    profile.cast::<ICoreWebView2Profile7>().ok()
+}
+
+fn read_extension_info(ext: &ICoreWebView2BrowserExtension) -> ExtensionInfo {
+    let mut id_pwstr = PWSTR::null();
+    let _ = unsafe { ext.Id(&mut id_pwstr) };
+    let id = take_pwstr(id_pwstr);
+
+    let mut name_pwstr = PWSTR::null();
+    let _ = unsafe { ext.Name(&mut name_pwstr) };
+    let name = take_pwstr(name_pwstr);
+
+    let mut enabled_b = BOOL::from(true);
+    let _ = unsafe { ext.IsEnabled(&mut enabled_b) };
+
+    ExtensionInfo {
+        id,
+        name,
+        enabled: enabled_b.as_bool(),
+    }
+}
+
+const EDGE_ADDONS_COMPAT_JS: &str = r#"(function(){
+  try {
+    var uad = navigator.userAgentData;
+    if (uad && Array.isArray(uad.brands)) {
+      var fixedBrands = uad.brands.map(function(b){
+        return b && b.brand === 'Microsoft Edge WebView2' ? { brand: 'Microsoft Edge', version: b.version } : b;
+      });
+      if (!fixedBrands.some(function(b){ return b && b.brand === 'Microsoft Edge'; })) {
+        fixedBrands.push({ brand: 'Microsoft Edge', version: '131' });
+      }
+      var proxyUad = {
+        brands: fixedBrands,
+        mobile: !!uad.mobile,
+        platform: uad.platform || 'Windows',
+        getHighEntropyValues: function(hints) {
+          return uad.getHighEntropyValues(hints).then(function(vals) {
+            if (vals && Array.isArray(vals.brands)) vals.brands = fixedBrands;
+            if (vals && Array.isArray(vals.fullVersionList)) {
+              vals.fullVersionList = vals.fullVersionList.map(function(b){
+                return b && b.brand === 'Microsoft Edge WebView2' ? { brand: 'Microsoft Edge', version: b.version } : b;
+              });
+            }
+            return vals;
+          });
+        },
+        toJSON: function() { return { brands: fixedBrands, mobile: !!uad.mobile, platform: uad.platform || 'Windows' }; }
+      };
+      Object.defineProperty(navigator, 'userAgentData', { configurable: true, get: function(){ return proxyUad; } });
+    }
+    if (!window.chrome) window.chrome = {};
+    if (!window.chrome.webstorePrivate) {
+      window.chrome.webstorePrivate = {
+        getBrowserLogin: function(cb){ if (cb) cb(''); },
+        getStoreLogin: function(cb){ if (cb) cb(''); },
+        getIsLauncherEnabled: function(cb){ if (cb) cb(false); },
+        beginInstallWithManifest3: function(details, cb){ if (cb) cb('success'); },
+        completeInstall: function(id, cb){ if (cb) cb(); }
+      };
+    }
+    document.addEventListener('click', function(e) {
+      var btn = e.target && e.target.closest && e.target.closest('button');
+      if (!btn) return;
+      var txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
+      if (txt === 'get' || txt === 'add extension') {
+        var m = location.pathname.match(/\/([a-p]{32})(?:\/|$)/i);
+        if (m) {
+          e.preventDefault();
+          e.stopPropagation();
+          location.href = 'lumen://localhost/extensions?install=' + m[1].toLowerCase();
+        }
+      }
+    }, true);
+  } catch(_) {}
+})();"#;
+
+enum ExtensionAction {
+    Enable(bool),
+    Remove,
+}
+
+fn mutate_extension_by_id(
+    webview: &WebView,
+    target_id: &str,
+    action: ExtensionAction,
+    on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
+) {
+    let Some(profile) = profile7_from_webview(webview) else {
+        on_done(Err("WebView2 profile extensions API unavailable".to_string()));
+        return;
+    };
+    let target = target_id.trim().to_string();
+    let cb = Arc::new(Mutex::new(Some(on_done)));
+    let list_handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+        if let Err(e) = hr {
+            if let Ok(mut g) = cb.lock()
+                && let Some(f) = g.take()
+            {
+                f(Err(format!("GetBrowserExtensions failed: {e}")));
+            }
+            return Ok(());
+        }
+        let Some(list) = list else {
+            if let Ok(mut g) = cb.lock()
+                && let Some(f) = g.take()
+            {
+                f(Err("Extension not found".to_string()));
+            }
+            return Ok(());
+        };
+        let mut count = 0u32;
+        let _ = unsafe { list.Count(&mut count) };
+        let mut matched: Option<ICoreWebView2BrowserExtension> = None;
+        for i in 0..count {
+            if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
+                let info = read_extension_info(&ext);
+                if info.id == target {
+                    matched = Some(ext);
+                    break;
+                }
+            }
+        }
+        let Some(ext) = matched else {
+            if let Ok(mut g) = cb.lock()
+                && let Some(f) = g.take()
+            {
+                f(Err("Extension not found".to_string()));
+            }
+            return Ok(());
+        };
+        let cb_inner = Arc::clone(&cb);
+        match action {
+            ExtensionAction::Enable(en) => {
+                let h = BrowserExtensionEnableCompletedHandler::create(Box::new(move |err| {
+                    if let Ok(mut g) = cb_inner.lock()
+                        && let Some(f) = g.take()
+                    {
+                        f(err.map_err(|e| format!("Enable failed: {e}")));
+                    }
+                    Ok(())
+                }));
+                let _ = unsafe { ext.Enable(en, &h) };
+            }
+            ExtensionAction::Remove => {
+                let h = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |err| {
+                    if let Ok(mut g) = cb_inner.lock()
+                        && let Some(f) = g.take()
+                    {
+                        f(err.map_err(|e| format!("Remove failed: {e}")));
+                    }
+                    Ok(())
+                }));
+                let _ = unsafe { ext.Remove(&h) };
+            }
+        }
+        Ok(())
+    }));
+    if let Err(e) = unsafe { profile.GetBrowserExtensions(&list_handler) } {
+        eprintln!("[Lumen Extensions] mutate GetBrowserExtensions error: {e}");
+    }
 }
 
 #[cfg(test)]

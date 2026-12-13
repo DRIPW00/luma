@@ -7,6 +7,7 @@ pub const INTERNAL_SETTINGS_URL: &str = "lumen://localhost/settings";
 pub const INTERNAL_HISTORY_URL: &str = "lumen://localhost/history";
 pub const INTERNAL_DOWNLOADS_URL: &str = "lumen://localhost/downloads";
 pub const INTERNAL_BOOKMARKS_URL: &str = "lumen://localhost/bookmarks";
+pub const INTERNAL_EXTENSIONS_URL: &str = "lumen://localhost/extensions";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +72,12 @@ pub fn resolve_omnibox_input(raw: &str, engine: SearchEngine) -> Option<String> 
         || lower == INTERNAL_BOOKMARKS_URL
     {
         return Some(INTERNAL_BOOKMARKS_URL.to_string());
+    }
+    if lower == "lumen://extensions"
+        || lower == "lumen://extensions/"
+        || lower == INTERNAL_EXTENSIONS_URL
+    {
+        return Some(INTERNAL_EXTENSIONS_URL.to_string());
     }
 
     // Reject script injection schemes from the address bar.

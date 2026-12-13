@@ -45,6 +45,7 @@ pub enum UiCommand {
     OpenPrivateWindow,
     OpenSettings,
     OpenHistory,
+    OpenExtensions,
     OpenTabShield { id: TabId },
     OpenProfileWheel,
     SwitchProfile { id: String },
@@ -106,11 +107,6 @@ pub struct ToolbarState {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub is_secure: bool,
-    pub is_maximized: bool,
-    pub sidebar_expanded: bool,
-    pub shield_active: bool,
-    pub blocked_count: Option<u64>,
-    pub has_downloads: bool,
     pub download_count: usize,
     pub downloading_active: bool,
     pub is_bookmarked: bool,
@@ -131,7 +127,6 @@ pub struct ToolbarState {
 pub struct SidebarState {
     pub tabs: Vec<TabSnapshot>,
     pub expanded: bool,
-    pub can_reopen_closed: bool,
     pub is_private: bool,
     pub theme: &'static str,
     pub reduce_motion: bool,
@@ -264,7 +259,6 @@ pub struct ProfileCardPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileWheelPayload {
-    pub hold_mode: bool,
     pub active_id: String,
     pub profiles: Vec<ProfileCardPayload>,
 }

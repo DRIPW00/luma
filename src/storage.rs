@@ -28,7 +28,6 @@ pub struct FavoriteEntry {
 pub struct BrowserSettings {
     pub search_engine: SearchEngine,
     pub online_suggestions: bool,
-    pub show_bookmarks_bar: bool,
     pub tab_sleep_minutes: u64,
     pub restore_session: bool,
     pub block_popups: bool,
@@ -43,7 +42,6 @@ impl Default for BrowserSettings {
         Self {
             search_engine: SearchEngine::DuckDuckGo,
             online_suggestions: false,
-            show_bookmarks_bar: false,
             tab_sleep_minutes: 10,
             restore_session: true,
             block_popups: true,

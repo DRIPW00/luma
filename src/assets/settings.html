@@ -578,6 +578,17 @@
       </div>
       <div class="hist-list" id="h-list"></div>
     </div>
+
+    <div class="card">
+      <div class="card-title">About Lumen</div>
+      <div class="row">
+        <div>
+          <div>Browser Version</div>
+          <div class="row-desc" id="about-channel">Stable release channel</div>
+        </div>
+        <span id="about-version" style="font-size:13px;font-weight:600;color:var(--accent);font-variant-numeric:tabular-nums;">Loading…</span>
+      </div>
+    </div>
   </div>
 
   <div class="import-backdrop" id="import-modal" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
@@ -1189,6 +1200,22 @@
           showToast("Could not create profile");
         }
       });
+
+      (async function loadVersion() {
+        const verEl = document.getElementById("about-version");
+        const chEl = document.getElementById("about-channel");
+        try {
+          const r = await fetch("/api/version");
+          if (!r.ok) throw new Error();
+          const info = await r.json();
+          verEl.textContent = info.version ? `v${info.version}` : "Unknown";
+          chEl.textContent = info.autoUpdateExempt
+            ? "Demo / Unreleased build (auto-update exempt)"
+            : "Stable release channel";
+        } catch (_) {
+          verEl.textContent = "Unavailable";
+        }
+      })();
     })();
   </script>
 </body>

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_VERSION: &str = "0.3.2";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/krishnasussssss/luma/releases/latest";
 const IST_OFFSET_SECS: u64 = 19_800; // UTC+05:30
@@ -71,7 +71,27 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+pub fn is_unreleased_or_demo_version(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    lower.contains("demo")
+        || lower.contains("unreleased")
+        || lower.contains("-alpha")
+        || lower.contains("-beta")
+        || lower.contains("-rc")
+        || lower.contains("-dev")
+        || lower.contains("-pre")
+        || lower.contains("-nightly")
+        || lower.contains("-canary")
+        || lower.contains("+dev")
+}
+
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    if is_unreleased_or_demo_version(latest) || is_unreleased_or_demo_version(current) {
+        return false;
+    }
     match (parse_semver(latest), parse_semver(current)) {
         (Some(l), Some(c)) => l > c,
         _ => false,
@@ -147,6 +167,9 @@ fn cleanup_stale_updates() {
 /// Checks GitHub Releases API once, stages `LumenSetup.exe` if a newer version exists,
 /// and returns `Ok(Some(tag_name))` when ready for restart.
 pub fn check_and_stage_update() -> Result<Option<String>, String> {
+    if is_unreleased_or_demo_version(CURRENT_VERSION) {
+        return Ok(None);
+    }
     let agent = build_http_agent();
     let mut resp = agent
         .get(GITHUB_LATEST_RELEASE_URL)
@@ -162,7 +185,7 @@ pub fn check_and_stage_update() -> Result<Option<String>, String> {
     let release: GithubRelease = serde_json::from_str(&raw_body)
         .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
 
-    if release.draft || release.prerelease {
+    if release.draft || release.prerelease || is_unreleased_or_demo_version(&release.tag_name) {
         return Ok(None);
     }
     if !is_newer_version(&release.tag_name, CURRENT_VERSION) {
@@ -270,6 +293,9 @@ pub fn spawn_update_scheduler<F>(on_update_ready: F)
 where
     F: Fn(String) + Send + 'static,
 {
+    if is_unreleased_or_demo_version(CURRENT_VERSION) {
+        return;
+    }
     std::thread::spawn(move || {
         let mut last_checked_day: Option<u64> = None;
         loop {
@@ -333,5 +359,19 @@ mod tests {
         assert!(!is_trusted_release_download_url(
             "https://user@github.com/evil/LumenSetup.exe"
         ));
+    }
+
+    #[test]
+    fn exempts_demo_and_unreleased_versions_from_auto_update() {
+        assert!(is_unreleased_or_demo_version("v0.4.0-demo"));
+        assert!(is_unreleased_or_demo_version("0.4.0-alpha.1"));
+        assert!(is_unreleased_or_demo_version("v0.4.0-rc1"));
+        assert!(is_unreleased_or_demo_version("v0.4.0-unreleased"));
+        assert!(!is_unreleased_or_demo_version("v0.3.5"));
+
+        assert!(!is_newer_version("v0.4.0-demo", "0.3.5"));
+        assert!(!is_newer_version("v0.4.0-beta.2", "0.3.5"));
+        assert!(!is_newer_version("v0.5.0", "0.4.0-demo"));
+        assert!(is_newer_version("v0.3.6", "0.3.5"));
     }
 }

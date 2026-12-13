@@ -599,6 +599,12 @@
           </span>
           <span class="newtab-label">Bookmarks</span>
         </button>
+        <button class="newtab-btn" id="btn-extensions" title="Extensions">
+          <span class="newtab-icon">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M6.2 3.2a1.4 1.4 0 1 1 2.8 0v1h2.5a1 1 0 0 1 1 1v2.5h-1a1.4 1.4 0 1 0 0 2.8h1V13a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5.2a1 1 0 0 1 1-1h2.7v-1z"/></svg>
+          </span>
+          <span class="newtab-label">Extensions</span>
+        </button>
         <button class="newtab-btn" id="btn-history" title="History (Ctrl+H)">
           <span class="newtab-icon">
             <svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.25"/><path d="M8 5.25v3l2 1.25"/></svg>
@@ -732,6 +738,9 @@
       });
       document.getElementById("btn-bookmarks").addEventListener("click", () => {
         send({ type: "open_bookmarks" });
+      });
+      document.getElementById("btn-extensions").addEventListener("click", () => {
+        send({ type: "open_extensions" });
       });
       document.getElementById("btn-history").addEventListener("click", () => {
         send({ type: "open_history" });
