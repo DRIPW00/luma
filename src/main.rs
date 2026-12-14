@@ -93,6 +93,7 @@ fn main() {
         return;
     }
 
+    #[cfg(target_os = "windows")]
     let is_private = std::env::args().any(|a| a == "--private");
     #[cfg(target_os = "windows")]
     let _instance_guard = if !is_private {

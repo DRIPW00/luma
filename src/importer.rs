@@ -173,12 +173,12 @@ pub fn import_browser_data(
 
 fn discover_sources() -> Vec<BrowserProfileSource> {
     let mut out = Vec::new();
-    let local_app = dirs::data_local_dir();
     let roaming_app = dirs::config_dir();
 
     let mut chromium_roots: Vec<(&str, &str, PathBuf, bool)> = Vec::new();
     #[cfg(target_os = "windows")]
     {
+        let local_app = dirs::data_local_dir();
         if let Some(ref local) = local_app {
             chromium_roots.push(("chrome", "Google Chrome", local.join(r"Google\Chrome\User Data"), false));
             chromium_roots.push(("edge", "Microsoft Edge", local.join(r"Microsoft\Edge\User Data"), false));

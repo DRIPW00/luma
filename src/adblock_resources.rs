@@ -27,6 +27,7 @@ pub fn encode_base64(input: &[u8]) -> String {
 }
 
 /// Parses a `data:<mime>;base64,<payload>` URL produced by adblock-rust redirect rules.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn parse_base64_data_url(data_url: &str) -> Option<(&str, Vec<u8>)> {
     let rest = data_url.strip_prefix("data:")?;
     let (meta, b64) = rest.split_once(";base64,")?;
@@ -35,6 +36,7 @@ pub fn parse_base64_data_url(data_url: &str) -> Option<(&str, Vec<u8>)> {
     Some((mime, bytes))
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
     fn val(b: u8) -> Option<u32> {
         match b {

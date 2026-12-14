@@ -469,6 +469,7 @@ impl StorageService {
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn get_permission(&self, host: &str, kind: &str) -> Option<bool> {
         if self.is_private || host.is_empty() {
             return None;

@@ -71,6 +71,7 @@ const BUILTIN_YOUTUBE_AD_RULES: &str = "\
 ||youtube.com/get_midroll_*\n\
 ||youtube.com/youtubei/v1/player/ad_break*\n";
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn is_google_mail_or_auth_context(page_host: &str, req_host: &str) -> bool {
     let is_gmail_page = matches!(page_host, "mail.google.com" | "gmail.com" | "accounts.google.com")
         || page_host.ends_with(".mail.google.com");
@@ -94,6 +95,7 @@ fn is_google_mail_or_auth_context(page_host: &str, req_host: &str) -> bool {
         || req_host.ends_with(".googleusercontent.com")
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn is_youtube_ad_request(req_host: &str, url: &str) -> bool {
     if matches!(
         req_host,
@@ -148,6 +150,7 @@ pub struct AdblockStatus {
     pub custom_rules: String,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkDecision {
     Allow,
@@ -353,6 +356,7 @@ impl AdblockService {
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn check_network(
         &self,
         url: &str,

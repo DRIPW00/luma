@@ -435,6 +435,7 @@ impl BrowserEnv {
             .unwrap_or(false)
     }
 
+    #[cfg(target_os = "windows")]
     fn active_profile_webview_name(&self) -> Option<String> {
         if self.is_private {
             return None;
@@ -493,6 +494,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let adblock = Arc::new(AdblockService::new(adblock_data_dir()));
 
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut window_builder = WindowBuilder::new()
         .with_title(if is_private { "Lumen (Private)" } else { "Lumen" })
         .with_window_icon(load_app_icon())
@@ -3458,6 +3460,7 @@ fn build_ui_webview(
     let expected_http = format!("http://lumen.localhost{ui_path}");
     let expected_custom = format!("lumen://localhost{ui_path}");
 
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut builder = WebViewBuilder::new_with_web_context(web_context)
         .with_bounds(bounds)
         .with_transparent(true)
@@ -3562,6 +3565,7 @@ fn create_page_webview(
     let pid_crash = env.active_profile_id.clone();
     let pid_blk = env.active_profile_id.clone();
 
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut builder = WebViewBuilder::new_with_web_context(web_context)
         .with_bounds(bounds)
         .with_incognito(env.is_effective_private());

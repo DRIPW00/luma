@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 const RULES_JSON: &str = include_str!("youtube_rules.json");
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Deserialize)]
 pub struct YouTubeRulesConfig {
     pub youtube_hosts: Vec<String>,
@@ -35,6 +36,7 @@ pub fn is_youtube_host(host: &str) -> bool {
 /// Builds the document-start YouTube script covering Layer 2 (JSON.parse/fetch/ytInitialPlayerResponse
 /// ad-field stripping across SPA navigations), Layer 3 (CSS hiding for banners/feed/sidebar ads),
 /// and Layer 4 (MutationObserver auto-mute/skip/seek fallback without polling).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn build_youtube_document_start_script() -> String {
     let cfg = rules_config();
     let ad_fields_json = serde_json::to_string(&cfg.ad_fields).unwrap_or_else(|_| "[]".into());

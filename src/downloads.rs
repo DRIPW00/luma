@@ -107,6 +107,7 @@ impl DownloadManager {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn now_epoch_i64() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -177,6 +178,7 @@ pub fn is_executable_or_script(filename: &str) -> bool {
     )
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn sanitize_download_filename(raw: &str) -> String {
     let leaf = raw
         .rsplit(['/', '\\'])

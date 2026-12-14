@@ -28,6 +28,7 @@ pub struct ExtensionInfo {
 }
 
 /// Global keyboard shortcuts intercepted from WebViews and dispatched to the app loop.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserShortcut {
     FocusAddressBar,
@@ -53,6 +54,7 @@ pub enum BrowserShortcut {
     ToggleFrameOverlay,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub enum PlatformDownloadEvent {
     Started(DownloadItem),
@@ -74,6 +76,7 @@ pub struct PermissionPromptRequest {
     pub kind: String,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub struct PageLifecycleCallbacks {
     pub on_favicon: Box<dyn Fn(Option<String>) + Send + Sync>,
     pub on_audio_changed: Box<dyn Fn(bool) + Send + Sync>,
