@@ -70,6 +70,7 @@ pub enum UiCommand {
     CloseFrameOverlay,
     RestartToUpdate,
     DismissUpdateBanner,
+    DismissDownloadToast,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -226,7 +227,18 @@ pub struct OverlayState {
     pub profile_wheel: Option<ProfileWheelPayload>,
     pub profile_transition: Option<ProfileTransitionPayload>,
     pub update_banner: Option<UpdateBannerPayload>,
+    pub download_toast: Option<DownloadToastPayload>,
     pub frame_stats: FrameStatsPayload,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadToastPayload {
+    pub id: DownloadId,
+    pub seq: u64,
+    pub filename: String,
+    pub media_kind: String,
+    pub total_bytes: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -346,6 +358,13 @@ mod tests {
         )
         .expect("valid clear draft");
         assert_eq!(clear, UiCommand::ClearAddressDraft);
+
+        let dl_dismiss = parse_ui_command(
+            "lumen://localhost/__ui/overlay",
+            r#"{"type":"dismiss_download_toast"}"#,
+        )
+        .expect("valid dismiss download toast");
+        assert_eq!(dl_dismiss, UiCommand::DismissDownloadToast);
     }
 
     #[test]

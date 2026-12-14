@@ -12,10 +12,10 @@ use crate::profiles::{BrowserProfile, ProfileManager, cleanup_deleted_profile_di
 use crate::storage::{BrowserSettings, SavedSessionTab, StorageService, ThemePreference};
 use crate::tabs::{CloseResult, Tab, TabId, TabManager};
 use crate::ui_bridge::{
-    ContextMenuPayload, FindBarPayload, FrameStatsPayload, OverlayState, PermissionPromptPayload,
-    ProfileCardPayload, ProfileTransitionPayload, ProfileWheelPayload, ShieldListInfo,
-    ShieldPanelPayload, SidebarState, SuggestionItem, TabSnapshot, ToolbarState, UiCommand,
-    UpdateBannerPayload, WindowAction, parse_ui_command,
+    ContextMenuPayload, DownloadToastPayload, FindBarPayload, FrameStatsPayload, OverlayState,
+    PermissionPromptPayload, ProfileCardPayload, ProfileTransitionPayload, ProfileWheelPayload,
+    ShieldListInfo, ShieldPanelPayload, SidebarState, SuggestionItem, TabSnapshot, ToolbarState,
+    UiCommand, UpdateBannerPayload, WindowAction, parse_ui_command,
 };
 use crate::url_util::{
     INTERNAL_BOOKMARKS_URL, INTERNAL_DOWNLOADS_URL, INTERNAL_EXTENSIONS_URL, INTERNAL_HISTORY_URL,
@@ -241,6 +241,9 @@ enum AppEvent {
     UpdateReady {
         version: String,
     },
+    DismissDownloadToastIfSeq {
+        seq: u64,
+    },
     FlushUi,
 }
 
@@ -270,6 +273,8 @@ struct AppUiState {
     profile_transition: Option<ProfileTransitionPayload>,
     profile_transition_fading: bool,
     update_banner: Option<UpdateBannerPayload>,
+    download_toast: Option<DownloadToastPayload>,
+    download_toast_seq: u64,
     address_bar_focused: bool,
     transition_seq: u64,
     is_fullscreen: bool,
@@ -304,6 +309,8 @@ impl AppUiState {
             profile_transition: None,
             profile_transition_fading: false,
             update_banner: None,
+            download_toast: None,
+            download_toast_seq: 0,
             address_bar_focused: false,
             transition_seq: 0,
             is_fullscreen: false,
@@ -400,6 +407,7 @@ impl AppUiState {
             || self.find_bar_visible
             || self.frame_hud_visible
             || self.update_banner.is_some()
+            || self.download_toast.is_some()
     }
 }
 
@@ -1322,8 +1330,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         return;
                     };
+                    let mut started_toast = None;
                     match ev {
                         PlatformDownloadEvent::Started(item) => {
+                            if profile_id == env.active_profile_id {
+                                started_toast = Some(item.clone());
+                            }
                             target_storage.upsert_download(&item);
                             if let Ok(mut dl) = target_downloads.lock() {
                                 dl.add_or_update(item);
@@ -1354,6 +1366,39 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             ui_state.dirty_downloads_tabs = true;
                             schedule_ui_flush(&mut ui_state, &env.proxy);
                         } else {
+                            if let Some(item) = started_toast {
+                                ui_state.download_toast_seq =
+                                    ui_state.download_toast_seq.wrapping_add(1);
+                                let seq = ui_state.download_toast_seq;
+                                let (media_kind, _, _) = media_kind_and_mime(&item.filename);
+                                ui_state.download_toast = Some(DownloadToastPayload {
+                                    id: item.id,
+                                    seq,
+                                    filename: item.filename,
+                                    media_kind: media_kind.to_string(),
+                                    total_bytes: item.total_bytes,
+                                });
+                                sync_overlay_visibility(
+                                    &window,
+                                    &ui_state,
+                                    &env.settings,
+                                    &overlay_wv,
+                                    platform.as_ref(),
+                                );
+                                push_overlay_state(
+                                    &tabs,
+                                    &ui_state,
+                                    &env,
+                                    &overlay_wv,
+                                    current_theme,
+                                    platform.as_ref(),
+                                );
+                                let p = env.proxy.clone();
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(Duration::from_secs(5));
+                                    let _ = p.send_event(AppEvent::DismissDownloadToastIfSeq { seq });
+                                });
+                            }
                             push_toolbar_state(
                                 &tabs,
                                 &ui_state,
@@ -1803,6 +1848,30 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if ui_state.dirty_downloads_tabs {
                         ui_state.dirty_downloads_tabs = false;
                         refresh_downloads_tabs(&tabs);
+                    }
+                }
+                AppEvent::DismissDownloadToastIfSeq { seq } => {
+                    if ui_state
+                        .download_toast
+                        .as_ref()
+                        .is_some_and(|t| t.seq == seq)
+                    {
+                        ui_state.download_toast = None;
+                        sync_overlay_visibility(
+                            &window,
+                            &ui_state,
+                            &env.settings,
+                            &overlay_wv,
+                            platform.as_ref(),
+                        );
+                        push_overlay_state(
+                            &tabs,
+                            &ui_state,
+                            &env,
+                            &overlay_wv,
+                            current_theme,
+                            platform.as_ref(),
+                        );
                     }
                 }
             },
@@ -2726,6 +2795,11 @@ fn handle_ui_command(
         }
         UiCommand::DismissUpdateBanner => {
             ui_state.update_banner = None;
+            sync_overlay_visibility(window, ui_state, &env.settings, overlay_wv, platform);
+            push_overlay_state(tabs, ui_state, env, overlay_wv, current_theme, platform);
+        }
+        UiCommand::DismissDownloadToast => {
+            ui_state.download_toast = None;
             sync_overlay_visibility(window, ui_state, &env.settings, overlay_wv, platform);
             push_overlay_state(tabs, ui_state, env, overlay_wv, current_theme, platform);
         }
@@ -3690,6 +3764,8 @@ fn create_page_webview(
             lower.starts_with("https://")
                 || lower.starts_with("http://")
                 || lower.starts_with("lumen://")
+                || lower.starts_with("chrome-extension://")
+                || lower.starts_with("extension://")
                 || lower.starts_with("file://")
                 || lower == "about:blank"
                 || lower == "about:srcdoc"
@@ -3843,7 +3919,10 @@ fn is_safe_tab_url(raw: &str) -> bool {
         return true;
     }
     Url::parse(trimmed).is_ok_and(|u| {
-        matches!(u.scheme(), "https" | "http" | "file" | "lumen")
+        matches!(
+            u.scheme(),
+            "https" | "http" | "file" | "lumen" | "chrome-extension" | "extension"
+        )
     })
 }
 
@@ -4109,7 +4188,19 @@ fn serve_internal_page(
             .lock()
             .map(|g| (g.items.clone(), g.last_error.clone()))
             .unwrap_or_default();
-        let bytes = serde_json::json!({ "items": items, "error": error })
+        let enriched: Vec<serde_json::Value> = items
+            .into_iter()
+            .map(|ext| {
+                let launch_url = extension_launch_url(&ext.id);
+                serde_json::json!({
+                    "id": ext.id,
+                    "name": ext.name,
+                    "enabled": ext.enabled,
+                    "launchUrl": launch_url,
+                })
+            })
+            .collect();
+        let bytes = serde_json::json!({ "items": enriched, "error": error })
             .to_string()
             .into_bytes();
         return json_response(200, bytes);
@@ -4148,11 +4239,15 @@ fn serve_internal_page(
         let Some(ext_id) = extract_edge_extension_id(&parsed.target) else {
             return json_response(
                 400,
-                br#"{"ok":false,"error":"Enter a valid Edge Add-ons URL or 32-character extension ID"}"#.to_vec(),
+                br#"{"ok":false,"error":"Enter a valid Edge Add-ons / Chrome Web Store URL or 32-character extension ID"}"#.to_vec(),
             );
         };
+        let prefer_cws = parsed
+            .target
+            .to_ascii_lowercase()
+            .contains("chromewebstore.google.com");
         let p = proxy.clone();
-        std::thread::spawn(move || match download_and_unpack_edge_crx(&ext_id) {
+        std::thread::spawn(move || match download_and_unpack_edge_crx(&ext_id, prefer_cws) {
             Ok(dir) => {
                 let _ = p.send_event(AppEvent::ExtensionsInstall {
                     path: dir.to_string_lossy().into_owned(),
@@ -4753,11 +4848,18 @@ fn sync_overlay_visibility(
         return;
     }
     platform.set_low_memory_mode(overlay_wv, false);
+    let has_bottom_toast = ui_state.update_banner.is_some() || ui_state.download_toast.is_some();
+    let both_bottom_toasts =
+        ui_state.update_banner.is_some() && ui_state.download_toast.is_some();
     let rect = if ui_state.has_modal_overlay() {
         overlay_modal_rect(window)
-    } else if ui_state.update_banner.is_some() && !ui_state.find_bar_visible && !ui_state.frame_hud_visible {
+    } else if has_bottom_toast
+        && !both_bottom_toasts
+        && !ui_state.find_bar_visible
+        && !ui_state.frame_hud_visible
+    {
         overlay_update_toast_rect(window)
-    } else if ui_state.update_banner.is_some() {
+    } else if has_bottom_toast {
         overlay_right_strip_rect(window)
     } else {
         overlay_corner_rect(
@@ -5000,6 +5102,7 @@ fn push_overlay_state(
         profile_wheel,
         profile_transition: ui_state.profile_transition.clone(),
         update_banner: ui_state.update_banner.clone(),
+        download_toast: ui_state.download_toast.clone(),
         frame_stats: ui_state.frame_stats(),
     };
 
@@ -5647,22 +5750,82 @@ fn extract_edge_extension_id(raw: &str) -> Option<String> {
         .map(|s| s.to_ascii_lowercase())
 }
 
-fn download_and_unpack_edge_crx(ext_id: &str) -> Result<PathBuf, String> {
-    let url = format!(
-        "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&prod=edgecrx&prodchannel=&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
-    );
-    let agent = build_suggestions_agent();
+fn extension_launch_url(ext_id: &str) -> Option<String> {
+    if !is_crx_id_segment(ext_id) {
+        return None;
+    }
+    let manifest_path = app_data_root()
+        .join("extensions")
+        .join(ext_id.to_ascii_lowercase())
+        .join("manifest.json");
+    let raw = std::fs::read_to_string(manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let rel = val
+        .get("options_ui")
+        .and_then(|o| o.get("page"))
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("options_page").and_then(|v| v.as_str()))
+        .or_else(|| {
+            val.get("action")
+                .and_then(|a| a.get("default_popup"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| {
+            val.get("browser_action")
+                .and_then(|a| a.get("default_popup"))
+                .and_then(|v| v.as_str())
+        })?
+        .trim()
+        .trim_start_matches('/');
+    if rel.is_empty() || rel.contains("..") || rel.contains('\\') {
+        return None;
+    }
+    Some(format!("chrome-extension://{}/{rel}", ext_id.to_ascii_lowercase()))
+}
+
+fn fetch_crx_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     let mut resp = agent
-        .get(&url)
+        .get(url)
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
         .call()
-        .map_err(|e| format!("Edge store download failed: {e}"))?;
+        .map_err(|e| format!("Store download failed: {e}"))?;
     let mut bytes = Vec::new();
     resp.body_mut()
         .as_reader()
         .take(64 * 1024 * 1024)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Edge CRX read failed: {e}"))?;
+        .map_err(|e| format!("CRX read failed: {e}"))?;
+    if !bytes.starts_with(b"Cr24") && !bytes.windows(4).any(|w| w == b"PK\x03\x04") {
+        return Err("Store returned an invalid extension package".to_string());
+    }
+    Ok(bytes)
+}
+
+fn download_and_unpack_edge_crx(ext_id: &str, prefer_cws: bool) -> Result<PathBuf, String> {
+    let edge_url = format!(
+        "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&prod=edgecrx&prodchannel=&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
+    );
+    let cws_url = format!(
+        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.0.0&acceptformat=crx2,crx3&x=id%3D{ext_id}%26uc"
+    );
+    let agent = build_suggestions_agent();
+    let urls = if prefer_cws {
+        [cws_url, edge_url]
+    } else {
+        [edge_url, cws_url]
+    };
+    let mut bytes = None;
+    let mut last_err = String::from("Extension download failed");
+    for u in urls {
+        match fetch_crx_bytes(&agent, &u) {
+            Ok(b) => {
+                bytes = Some(b);
+                break;
+            }
+            Err(err) => last_err = err,
+        }
+    }
+    let bytes = bytes.ok_or(last_err)?;
 
     let dest = app_data_root().join("extensions").join(ext_id);
     if dest.exists() {

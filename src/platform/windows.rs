@@ -39,7 +39,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_22,
     ICoreWebView2_3, ICoreWebView2_19, ICoreWebView2BrowserExtension, ICoreWebView2Deferral,
     ICoreWebView2DownloadOperation, ICoreWebView2Environment9,
-    ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Profile7, ICoreWebView2Settings2,
+    ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Profile7,
     ICoreWebView2Settings4, ICoreWebView2Settings6,
 };
 use webview2_com::{
@@ -593,19 +593,12 @@ impl PlatformBackend for WindowsBackend {
         let core = webview.webview();
         let env = webview.environment();
 
-        if let Ok(settings) = unsafe { core.Settings() }
-            && let Ok(s2) = settings.cast::<ICoreWebView2Settings2>()
+        // Register store compatibility at WebView creation so document-start scripts always
+        // run on the initial navigation to Edge Add-ons / Chrome Web Store.
         {
-            let mut ua_pwstr = PWSTR::null();
-            if unsafe { s2.UserAgent(&mut ua_pwstr) }.is_ok() {
-                let ua = take_pwstr(ua_pwstr);
-                if ua.contains("WebView2") {
-                    let clean_ua = ua.replace("WebView2", "");
-                    let h = HSTRING::from(clean_ua);
-                    unsafe {
-                        let _ = s2.SetUserAgent(&h);
-                    }
-                }
+            let compat_h = HSTRING::from(EDGE_ADDONS_COMPAT_JS);
+            unsafe {
+                let _ = core.AddScriptToExecuteOnDocumentCreated(&compat_h, None);
             }
         }
 
@@ -1163,16 +1156,34 @@ impl PlatformBackend for WindowsBackend {
                     };
 
                     let referer = unsafe { request.Headers() }.ok().and_then(|headers| {
-                        let req_host = host_from_url(&url);
-                        if req_host == "microsoftedge.microsoft.com" || req_host == "edge.microsoft.com" {
-                            let mut ch = PWSTR::null();
-                            if unsafe { headers.GetHeader(w!("Sec-CH-UA"), &mut ch) }.is_ok() {
-                                let val = take_pwstr(ch);
-                                if val.contains("Microsoft Edge WebView2") {
-                                    let fixed = val.replace("Microsoft Edge WebView2", "Microsoft Edge");
-                                    let fh = HSTRING::from(fixed);
+                        let req_host = normalize_host(&host_from_url(&url));
+                        if matches!(
+                            req_host.as_str(),
+                            "microsoftedge.microsoft.com"
+                                | "edge.microsoft.com"
+                                | "chromewebstore.google.com"
+                        ) {
+                            for hdr_name in [w!("Sec-CH-UA"), w!("Sec-CH-UA-Full-Version-List")] {
+                                let mut ch = PWSTR::null();
+                                if unsafe { headers.GetHeader(hdr_name, &mut ch) }.is_ok() {
+                                    let val = take_pwstr(ch);
+                                    if val.contains("Microsoft Edge WebView2") {
+                                        let fixed = val.replace("Microsoft Edge WebView2", "Microsoft Edge");
+                                        let fh = HSTRING::from(fixed);
+                                        unsafe {
+                                            let _ = headers.SetHeader(hdr_name, &fh);
+                                        }
+                                    }
+                                }
+                            }
+                            let mut ua_h = PWSTR::null();
+                            if unsafe { headers.GetHeader(w!("User-Agent"), &mut ua_h) }.is_ok() {
+                                let ua_val = take_pwstr(ua_h);
+                                if ua_val.contains("WebView2") {
+                                    let cleaned = ua_val.replace(" WebView2", "").replace("WebView2", "");
+                                    let uh = HSTRING::from(cleaned);
                                     unsafe {
-                                        let _ = headers.SetHeader(w!("Sec-CH-UA"), &fh);
+                                        let _ = headers.SetHeader(w!("User-Agent"), &uh);
                                     }
                                 }
                             }
@@ -1462,7 +1473,11 @@ fn web_origin_from_url(raw: &str) -> Option<String> {
 
 fn is_allowed_link_scheme(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://") || lower == "about:blank"
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("chrome-extension://")
+        || lower.starts_with("extension://")
+        || lower == "about:blank"
 }
 
 #[derive(Default)]
@@ -1495,12 +1510,6 @@ fn refresh_document_start_script(
             script_for_frame.push('\n');
         }
         script_for_frame.push_str(&youtube::build_youtube_document_start_script());
-    }
-    if frame_host == "microsoftedge.microsoft.com" {
-        if !script_for_frame.is_empty() {
-            script_for_frame.push('\n');
-        }
-        script_for_frame.push_str(EDGE_ADDONS_COMPAT_JS);
     }
 
     let (combined, seq) = {
@@ -1662,56 +1671,177 @@ fn read_extension_info(ext: &ICoreWebView2BrowserExtension) -> ExtensionInfo {
 
 const EDGE_ADDONS_COMPAT_JS: &str = r#"(function(){
   try {
-    var uad = navigator.userAgentData;
-    if (uad && Array.isArray(uad.brands)) {
-      var fixedBrands = uad.brands.map(function(b){
-        return b && b.brand === 'Microsoft Edge WebView2' ? { brand: 'Microsoft Edge', version: b.version } : b;
-      });
-      if (!fixedBrands.some(function(b){ return b && b.brand === 'Microsoft Edge'; })) {
-        fixedBrands.push({ brand: 'Microsoft Edge', version: '131' });
-      }
-      var proxyUad = {
-        brands: fixedBrands,
-        mobile: !!uad.mobile,
-        platform: uad.platform || 'Windows',
-        getHighEntropyValues: function(hints) {
-          return uad.getHighEntropyValues(hints).then(function(vals) {
-            if (vals && Array.isArray(vals.brands)) vals.brands = fixedBrands;
-            if (vals && Array.isArray(vals.fullVersionList)) {
-              vals.fullVersionList = vals.fullVersionList.map(function(b){
-                return b && b.brand === 'Microsoft Edge WebView2' ? { brand: 'Microsoft Edge', version: b.version } : b;
-              });
-            }
-            return vals;
-          });
-        },
-        toJSON: function() { return { brands: fixedBrands, mobile: !!uad.mobile, platform: uad.platform || 'Windows' }; }
-      };
-      Object.defineProperty(navigator, 'userAgentData', { configurable: true, get: function(){ return proxyUad; } });
+    var host = (location.hostname || '').toLowerCase();
+    if (host !== 'microsoftedge.microsoft.com' && host !== 'chromewebstore.google.com') return;
+
+    var rawUa = navigator.userAgent || '';
+    var edgMatch = rawUa.match(/(?:Edg|Chrome)\/([\d.]+)/);
+    var fullVer = (edgMatch && edgMatch[1]) ? edgMatch[1] : '131.0.0.0';
+    var major = fullVer.split('.')[0] || '131';
+    if (rawUa.indexOf('WebView2') !== -1 || rawUa.indexOf('Edg/') === -1) {
+      var cleanUa = rawUa.replace(/\s*WebView2\b/g, '');
+      if (cleanUa.indexOf('Edg/') === -1) cleanUa += ' Edg/' + fullVer;
+      try {
+        Object.defineProperty(navigator, 'userAgent', { configurable: true, get: function(){ return cleanUa; } });
+      } catch(_) {}
     }
+
+    var origUad = navigator.userAgentData;
+    var mapBrand = function(b) {
+      if (!b) return b;
+      return b.brand === 'Microsoft Edge WebView2' ? { brand: 'Microsoft Edge', version: b.version || major } : b;
+    };
+    var fixedBrands = (origUad && Array.isArray(origUad.brands) && origUad.brands.length)
+      ? origUad.brands.map(mapBrand)
+      : [
+          { brand: 'Microsoft Edge', version: major },
+          { brand: 'Chromium', version: major },
+          { brand: 'Not_A Brand', version: '24' }
+        ];
+    if (!fixedBrands.some(function(b){ return b && b.brand === 'Microsoft Edge'; })) {
+      fixedBrands.unshift({ brand: 'Microsoft Edge', version: major });
+    }
+    var fullList = [
+      { brand: 'Microsoft Edge', version: fullVer },
+      { brand: 'Chromium', version: fullVer },
+      { brand: 'Not_A Brand', version: '24.0.0.0' }
+    ];
+    var proxyUad = {
+      brands: fixedBrands,
+      mobile: false,
+      platform: (origUad && origUad.platform) ? origUad.platform : 'Windows',
+      getHighEntropyValues: function(hints) {
+        if (origUad && typeof origUad.getHighEntropyValues === 'function') {
+          return origUad.getHighEntropyValues(hints).then(function(vals) {
+            var out = Object.assign({}, vals || {});
+            out.brands = fixedBrands;
+            out.fullVersionList = (Array.isArray(out.fullVersionList) && out.fullVersionList.length)
+              ? out.fullVersionList.map(mapBrand)
+              : fullList;
+            if (!out.uaFullVersion) out.uaFullVersion = fullVer;
+            if (!out.platform) out.platform = 'Windows';
+            if (!out.platformVersion) out.platformVersion = '15.0.0';
+            if (!out.architecture) out.architecture = 'x86';
+            if (!out.bitness) out.bitness = '64';
+            return out;
+          }).catch(function() {
+            return { brands: fixedBrands, mobile: false, platform: 'Windows', platformVersion: '15.0.0', architecture: 'x86', bitness: '64', model: '', uaFullVersion: fullVer, fullVersionList: fullList };
+          });
+        }
+        return Promise.resolve({
+          brands: fixedBrands, mobile: false, platform: 'Windows', platformVersion: '15.0.0',
+          architecture: 'x86', bitness: '64', model: '', uaFullVersion: fullVer, fullVersionList: fullList
+        });
+      },
+      toJSON: function() { return { brands: fixedBrands, mobile: false, platform: 'Windows' }; }
+    };
+    try {
+      Object.defineProperty(navigator, 'userAgentData', { configurable: true, get: function(){ return proxyUad; } });
+    } catch(_) {}
+
     if (!window.chrome) window.chrome = {};
     if (!window.chrome.webstorePrivate) {
       window.chrome.webstorePrivate = {
         getBrowserLogin: function(cb){ if (cb) cb(''); },
         getStoreLogin: function(cb){ if (cb) cb(''); },
         getIsLauncherEnabled: function(cb){ if (cb) cb(false); },
+        isInIncognitoMode: function(cb){ if (cb) cb(false); },
         beginInstallWithManifest3: function(details, cb){ if (cb) cb('success'); },
-        completeInstall: function(id, cb){ if (cb) cb(); }
+        completeInstall: function(id, cb){ if (cb) cb(); },
+        getExtensionStatus: function(id, manifest, cb){ if (cb) cb('installable'); }
       };
     }
-    document.addEventListener('click', function(e) {
-      var btn = e.target && e.target.closest && e.target.closest('button');
-      if (!btn) return;
-      var txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
-      if (txt === 'get' || txt === 'add extension') {
-        var m = location.pathname.match(/\/([a-p]{32})(?:\/|$)/i);
-        if (m) {
-          e.preventDefault();
-          e.stopPropagation();
-          location.href = 'lumen://localhost/extensions?install=' + m[1].toLowerCase();
+    if (!window.chrome.edgeMarketingPagePrivate) {
+      window.chrome.edgeMarketingPagePrivate = {
+        getFeatureFlags: function(cb){ if (cb) cb({}); }
+      };
+    }
+
+    var currentExtId = function() {
+      var m = (location.pathname || '').match(/\/([a-p]{32})(?:\/|$)/i);
+      return m ? m[1].toLowerCase() : null;
+    };
+    var triggerLumenInstall = function(extId) {
+      if (!extId) return;
+      location.href = 'lumen://localhost/extensions?install=' + encodeURIComponent(location.href);
+    };
+
+    var enhanceStoreUi = function() {
+      var extId = currentExtId();
+      var pill = document.getElementById('lumen-store-install-pill');
+      if (!extId) {
+        if (pill) pill.remove();
+        return;
+      }
+      var btns = document.querySelectorAll('button, [role="button"]');
+      for (var i = 0; i < btns.length; i++) {
+        var b = btns[i];
+        if (!b || b.id === 'lumen-store-install-pill') continue;
+        var txt = (b.innerText || b.textContent || '').trim().toLowerCase();
+        if (txt === 'get' || txt === 'add extension' || txt === 'add to chrome' || txt === 'add to edge') {
+          if (b.disabled) b.disabled = false;
+          b.removeAttribute('disabled');
+          b.setAttribute('aria-disabled', 'false');
+          b.style.pointerEvents = 'auto';
+          b.style.opacity = '1';
+          b.style.cursor = 'pointer';
+          if (txt === 'get' && !b.dataset.lumenLabeled) {
+            b.dataset.lumenLabeled = '1';
+            b.title = 'Install extension directly in Lumen';
+          }
         }
       }
-    }, true);
+      if (!pill && document.body) {
+        pill = document.createElement('button');
+        pill.id = 'lumen-store-install-pill';
+        pill.type = 'button';
+        pill.textContent = 'Install in Lumen';
+        pill.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483647;padding:10px 16px;border:none;border-radius:999px;background:#0a84ff;color:#fff;font:600 13px/1 system-ui,-apple-system,Segoe UI,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.32);cursor:pointer;';
+        pill.addEventListener('click', function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+          triggerLumenInstall(currentExtId());
+        });
+        document.body.appendChild(pill);
+      }
+    };
+
+    var handleStoreTrigger = function(e) {
+      var extId = currentExtId();
+      if (!extId) return;
+      var btn = e.target && e.target.closest && e.target.closest('button, [role="button"]');
+      if (!btn || btn.id === 'lumen-store-install-pill') return;
+      var txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
+      if (txt === 'get' || txt === 'add extension' || txt === 'add to chrome' || txt === 'add to edge') {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerLumenInstall(extId);
+      }
+    };
+    document.addEventListener('pointerdown', handleStoreTrigger, true);
+    document.addEventListener('click', handleStoreTrigger, true);
+
+    var obsTimer = 0;
+    var scheduleEnhance = function() {
+      if (obsTimer) return;
+      obsTimer = setTimeout(function() {
+        obsTimer = 0;
+        enhanceStoreUi();
+      }, 120);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', function() {
+        enhanceStoreUi();
+        if (document.body && typeof MutationObserver === 'function') {
+          new MutationObserver(scheduleEnhance).observe(document.body, { childList: true, subtree: true });
+        }
+      });
+    } else {
+      enhanceStoreUi();
+      if (document.body && typeof MutationObserver === 'function') {
+        new MutationObserver(scheduleEnhance).observe(document.body, { childList: true, subtree: true });
+      }
+    }
   } catch(_) {}
 })();"#;
 

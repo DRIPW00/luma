@@ -122,16 +122,19 @@
   <div class="page">
     <div class="head">
       <div>
-        <h1>Edge Extensions</h1>
-        <div class="subtitle">Compatible with unpacked Microsoft Edge &amp; Chromium (Manifest V2/V3) extensions</div>
+        <h1>Extensions</h1>
+        <div class="subtitle">Compatible with Edge Add-ons, Chrome Web Store &amp; unpacked Chromium (MV2/MV3) extensions</div>
       </div>
-      <a class="btn" href="https://microsoftedge.microsoft.com/addons" target="_blank" rel="noopener">Edge Add-ons Store</a>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <a class="btn" href="https://microsoftedge.microsoft.com/addons" target="_blank" rel="noopener">Edge Add-ons</a>
+        <a class="btn" href="https://chromewebstore.google.com" target="_blank" rel="noopener">Chrome Web Store</a>
+      </div>
     </div>
 
     <div class="card">
-      <div class="card-title">Install from Edge Add-ons Store</div>
+      <div class="card-title">Install from Store URL or Extension ID</div>
       <form class="install-row" id="edge-form">
-        <input type="text" id="edge-input" placeholder="Edge Add-ons URL or 32-char Extension ID (e.g. odfafepnkmbhccpbejgmiehpchacaeak)" required spellcheck="false" />
+        <input type="text" id="edge-input" placeholder="Edge Add-ons / Chrome Web Store URL or 32-char Extension ID" required spellcheck="false" />
         <button type="submit" class="btn primary">Install from Store</button>
       </form>
       <div class="card-title" style="margin-top:16px">Load Unpacked Extension</div>
@@ -184,6 +187,17 @@
 
           const actions = document.createElement("div");
           actions.className = "ext-actions";
+
+          if (ext.launchUrl) {
+            const openBtn = document.createElement("button");
+            openBtn.type = "button";
+            openBtn.className = "btn";
+            openBtn.textContent = "Open";
+            openBtn.addEventListener("click", () => {
+              window.open(ext.launchUrl, "_blank", "noopener");
+            });
+            actions.appendChild(openBtn);
+          }
 
           const toggle = document.createElement("button");
           toggle.type = "button";
@@ -290,10 +304,10 @@
       window.__lumenRefreshExtensions = () => loadExtensions(false);
       loadExtensions(true);
 
-      const pendingId = new URLSearchParams(location.search).get("install");
-      if (pendingId && /^[a-p]{32}$/i.test(pendingId)) {
+      const pendingTarget = new URLSearchParams(location.search).get("install");
+      if (pendingTarget && (/^[a-p]{32}$/i.test(pendingTarget) || /^https:\/\/(microsoftedge\.microsoft\.com|chromewebstore\.google\.com)\//i.test(pendingTarget))) {
         history.replaceState(null, "", "/extensions");
-        installFromEdge(pendingId);
+        installFromEdge(pendingTarget);
       }
     })();
   </script>

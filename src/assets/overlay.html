@@ -483,8 +483,9 @@
       line-height: 1.4;
     }
 
-    /* Update available notification (bottom-right) */
-    #update-toast {
+    /* Update available & download started notifications (bottom-right) */
+    #update-toast,
+    #download-toast {
       position: fixed;
       right: 16px;
       bottom: 16px;
@@ -502,7 +503,16 @@
       transition: transform 180ms var(--spring), opacity 160ms var(--spring);
     }
 
-    #update-toast.open {
+    #download-toast {
+      z-index: 25;
+    }
+
+    #download-toast.above-update {
+      bottom: 146px;
+    }
+
+    #update-toast.open,
+    #download-toast.open {
       display: flex;
       transform: translateY(0) scale(1);
       opacity: 1;
@@ -1123,6 +1133,18 @@
     </div>
   </aside>
 
+  <aside id="download-toast" role="status" aria-live="polite">
+    <div class="upd-head">
+      <span class="upd-title" id="dl-toast-title">Download Started</span>
+      <span class="upd-ver" id="dl-toast-kind">File</span>
+    </div>
+    <div class="upd-sub" id="dl-toast-name" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div>
+    <div class="sp-actions">
+      <button class="sp-btn" id="dl-toast-dismiss" type="button">Dismiss</button>
+      <button class="sp-btn primary" id="dl-toast-open" type="button">Downloads</button>
+    </div>
+  </aside>
+
   <script>
     (function () {
       const backdrop = document.getElementById("backdrop");
@@ -1174,6 +1196,11 @@
       const updVer = document.getElementById("upd-ver");
       const updLater = document.getElementById("upd-later");
       const updRestart = document.getElementById("upd-restart");
+      const downloadToast = document.getElementById("download-toast");
+      const dlToastKind = document.getElementById("dl-toast-kind");
+      const dlToastName = document.getElementById("dl-toast-name");
+      const dlToastDismiss = document.getElementById("dl-toast-dismiss");
+      const dlToastOpen = document.getElementById("dl-toast-open");
 
       let currentShield = null;
       let currentPerm = null;
@@ -1532,6 +1559,41 @@
 
       updLater.addEventListener("click", () => send({ type: "dismiss_update_banner" }));
       updRestart.addEventListener("click", () => send({ type: "restart_to_update" }));
+      dlToastDismiss.addEventListener("click", () => send({ type: "dismiss_download_toast" }));
+      dlToastOpen.addEventListener("click", () => {
+        send({ type: "open_downloads" });
+        send({ type: "dismiss_download_toast" });
+      });
+
+      function formatToastBytes(bytes) {
+        if (!bytes || bytes <= 0) return "";
+        if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(1) + " GB";
+        if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+        if (bytes >= 1024) return Math.round(bytes / 1024) + " KB";
+        return bytes + " B";
+      }
+
+      function renderDownloadToast(dl, hasUpdate) {
+        if (!dl || !dl.filename) {
+          downloadToast.classList.remove("open", "above-update");
+          return;
+        }
+        const labels = {
+          video: "Video",
+          audio: "Audio",
+          image: "Image",
+          pdf: "PDF",
+          archive: "Archive",
+          installer: "Setup",
+          document: "Document",
+          other: "File"
+        };
+        dlToastKind.textContent = labels[dl.mediaKind] || "Media";
+        const sizeLabel = formatToastBytes(dl.totalBytes);
+        dlToastName.textContent = sizeLabel ? `${dl.filename} · ${sizeLabel}` : dl.filename;
+        downloadToast.classList.toggle("above-update", Boolean(hasUpdate));
+        downloadToast.classList.add("open");
+      }
 
       function renderUpdateToast(upd) {
         if (!upd || !upd.version) {
@@ -1979,6 +2041,7 @@
         renderProfileWheel(state.profileWheel);
         renderProfileTransition(state.profileTransition);
         renderUpdateToast(state.updateBanner);
+        renderDownloadToast(state.downloadToast, Boolean(state.updateBanner));
         renderFrameHud(state.frameStats);
       };
 
