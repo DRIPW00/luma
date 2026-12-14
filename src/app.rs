@@ -38,7 +38,9 @@ use tao::window::{Fullscreen, Icon, Theme, Window, WindowBuilder};
 use url::Url;
 use wry::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use wry::http::{HeaderValue, Method, Request, Response};
-use wry::{PageLoadEvent, Rect, Theme as WryTheme, WebContext, WebView, WebViewBuilder};
+use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
+#[cfg(target_os = "windows")]
+use wry::Theme as WryTheme;
 
 #[cfg(target_os = "windows")]
 use tao::platform::windows::WindowBuilderExtWindows;
@@ -3531,6 +3533,8 @@ fn create_page_webview(
     env: &BrowserEnv,
     platform: &dyn PlatformBackend,
 ) -> Result<WebView, Box<dyn std::error::Error>> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = theme;
     let load_proxy = env.proxy.clone();
     let title_proxy = env.proxy.clone();
     let sc_proxy = env.proxy.clone();
@@ -5324,6 +5328,7 @@ fn theme_str(theme: Theme) -> &'static str {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn to_wry_theme(theme: Theme) -> WryTheme {
     match theme {
         Theme::Dark => WryTheme::Dark,

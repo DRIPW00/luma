@@ -167,6 +167,9 @@ fn cleanup_stale_updates() {
 /// Checks GitHub Releases API once, stages `LumenSetup.exe` if a newer version exists,
 /// and returns `Ok(Some(tag_name))` when ready for restart.
 pub fn check_and_stage_update() -> Result<Option<String>, String> {
+    if !cfg!(target_os = "windows") {
+        return Ok(None);
+    }
     if is_unreleased_or_demo_version(CURRENT_VERSION) {
         return Ok(None);
     }

@@ -7,6 +7,8 @@ use std::sync::Arc;
 use tao::window::{Theme, Window};
 use wry::WebView;
 
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -161,6 +163,14 @@ pub fn open_path_in_os(path: &Path) {
     {
         windows::open_path_in_shell(path);
     }
+    #[cfg(target_os = "macos")]
+    {
+        macos::open_path_in_shell(path);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = path;
+    }
 }
 
 pub fn current_backend() -> Box<dyn PlatformBackend> {
@@ -168,8 +178,12 @@ pub fn current_backend() -> Box<dyn PlatformBackend> {
     {
         Box::new(windows::WindowsBackend::new())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        compile_error!("Windows backend is active; macOS backend will be added in Phase 6.")
+        Box::new(macos::MacosBackend::new())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        compile_error!("Unsupported target OS; only Windows and macOS are supported.")
     }
 }
