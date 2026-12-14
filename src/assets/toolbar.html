@@ -600,6 +600,7 @@
       const loadingBar = document.getElementById("loading-bar");
 
       let currentCommittedUrl = "";
+      let lastTabId = 0;
       let isInputFocused = false;
       let shouldSelectAllOnFocus = false;
       let blurTimer = null;
@@ -695,10 +696,15 @@
         blurTimer = setTimeout(() => {
           blurTimer = null;
           if (!isInputFocused) {
-            addressInput.value = currentCommittedUrl;
-            send({ type: "address_bar_input", query: "", focused: false });
+            send({ type: "address_bar_input", query: addressInput.value, focused: false });
           }
         }, 140);
+      });
+
+      window.addEventListener("blur", () => {
+        if (isInputFocused) {
+          addressInput.blur();
+        }
       });
 
       addressInput.addEventListener("keydown", (e) => {
@@ -710,8 +716,15 @@
           send({ type: "suggestion_step", delta: -1 });
         } else if (e.key === "Escape") {
           e.preventDefault();
+          if (blurTimer) {
+            clearTimeout(blurTimer);
+            blurTimer = null;
+          }
+          isInputFocused = false;
+          addressWrap.classList.remove("focused");
           addressInput.value = currentCommittedUrl;
           addressInput.blur();
+          send({ type: "clear_address_draft" });
           send({ type: "return_focus_to_page" });
         }
       });
@@ -762,9 +775,28 @@
         document.documentElement.classList.toggle("reduce-motion", Boolean(state.reduceMotion));
         document.documentElement.classList.toggle("reduce-transparency", Boolean(state.reduceTransparency));
 
+        if (isInputFocused && !document.hasFocus()) {
+          isInputFocused = false;
+          addressWrap.classList.remove("focused");
+          addressInput.setAttribute("aria-expanded", "false");
+        }
+
         currentCommittedUrl = state.url || "";
-        if (!isInputFocused) {
-          addressInput.value = currentCommittedUrl;
+        const nextValue = (state.draft !== null && state.draft !== undefined)
+          ? state.draft
+          : currentCommittedUrl;
+        const tabChanged = typeof state.tabId === "number" && state.tabId !== lastTabId;
+        if (typeof state.tabId === "number") {
+          lastTabId = state.tabId;
+        }
+        if (tabChanged || !isInputFocused) {
+          if (blurTimer) {
+            clearTimeout(blurTimer);
+            blurTimer = null;
+          }
+          if (addressInput.value !== nextValue) {
+            addressInput.value = nextValue;
+          }
         }
         addressInput.setAttribute("aria-expanded", Boolean(state.suggestionsOpen) ? "true" : "false");
 

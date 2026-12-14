@@ -48,12 +48,12 @@ use webview2_com::{
     BytesReceivedChangedEventHandler, ContainsFullScreenElementChangedEventHandler,
     ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
     DownloadStartingEventHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
-    IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
     ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
-    StateChangedEventHandler, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
-    take_pwstr,
+    SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
+    WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
 use windows::Win32::Graphics::Dwm::{
@@ -934,9 +934,73 @@ impl PlatformBackend for WindowsBackend {
             let _ = unsafe { core.add_PermissionRequested(&handler, &mut token) };
         }
 
-        // 8. Navigation tracking, Error pages, Process crash recovery, and Adblock/YouTube hooks
+        // 8. Navigation tracking, SPA URL/history tracking, Error pages, Process crash recovery, and Adblock/YouTube hooks
         let current_doc_url = Arc::new(RwLock::new(String::new()));
         let frame_scripts = Arc::new(Mutex::new(FrameScriptCache::default()));
+        let url_cb = Arc::new(callbacks.on_url_changed);
+
+        {
+            let doc_url_src = Arc::clone(&current_doc_url);
+            let url_cb_src = Arc::clone(&url_cb);
+            let source_handler = SourceChangedEventHandler::create(Box::new(move |sender, args| {
+                let Some(wv) = sender else {
+                    return Ok(());
+                };
+                unsafe {
+                    let mut is_new_doc = BOOL::from(false);
+                    if let Some(args) = args {
+                        let _ = args.IsNewDocument(&mut is_new_doc);
+                    }
+                    let mut uri_pwstr = PWSTR::null();
+                    if wv.Source(&mut uri_pwstr).is_ok() {
+                        let uri = take_pwstr(uri_pwstr);
+                        if let Ok(mut w) = doc_url_src.write() {
+                            *w = uri.clone();
+                        }
+                        let mut can_back = BOOL::from(false);
+                        let mut can_fwd = BOOL::from(false);
+                        let _ = wv.CanGoBack(&mut can_back);
+                        let _ = wv.CanGoForward(&mut can_fwd);
+                        url_cb_src(
+                            uri,
+                            can_back.as_bool(),
+                            can_fwd.as_bool(),
+                            is_new_doc.as_bool(),
+                        );
+                    }
+                }
+                Ok(())
+            }));
+            let mut token = 0i64;
+            let _ = unsafe { core.add_SourceChanged(&source_handler, &mut token) };
+        }
+
+        {
+            let doc_url_hist = Arc::clone(&current_doc_url);
+            let url_cb_hist = Arc::clone(&url_cb);
+            let history_handler = HistoryChangedEventHandler::create(Box::new(move |sender, _args| {
+                let Some(wv) = sender else {
+                    return Ok(());
+                };
+                unsafe {
+                    let mut uri_pwstr = PWSTR::null();
+                    if wv.Source(&mut uri_pwstr).is_ok() {
+                        let uri = take_pwstr(uri_pwstr);
+                        if let Ok(mut w) = doc_url_hist.write() {
+                            *w = uri.clone();
+                        }
+                        let mut can_back = BOOL::from(false);
+                        let mut can_fwd = BOOL::from(false);
+                        let _ = wv.CanGoBack(&mut can_back);
+                        let _ = wv.CanGoForward(&mut can_fwd);
+                        url_cb_hist(uri, can_back.as_bool(), can_fwd.as_bool(), false);
+                    }
+                }
+                Ok(())
+            }));
+            let mut token = 0i64;
+            let _ = unsafe { core.add_HistoryChanged(&history_handler, &mut token) };
+        }
 
         {
             let doc_url_lock = Arc::clone(&current_doc_url);

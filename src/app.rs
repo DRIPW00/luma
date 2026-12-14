@@ -130,6 +130,14 @@ enum AppEvent {
         started: bool,
         url: String,
     },
+    UrlChanged {
+        profile_id: String,
+        tab_id: TabId,
+        url: String,
+        can_go_back: bool,
+        can_go_forward: bool,
+        is_new_document: bool,
+    },
     TitleChanged {
         profile_id: String,
         tab_id: TabId,
@@ -742,12 +750,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 tab.nav_seq = tab.nav_seq.wrapping_add(1);
                                 tab.last_failed_url = None;
                             }
-                            if !norm_url.is_empty()
-                                && !norm_url.starts_with("data:")
-                                && !(norm_url == "about:blank" && tab.url != "about:blank")
-                            {
-                                tab.url = norm_url;
-                            }
+                            apply_committed_tab_url(tab, &norm_url, true);
                         }
                         return;
                     }
@@ -772,6 +775,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let mut finished_title = String::new();
                     let mut apply_zoom: Option<f64> = None;
                     let mut tab_nav_seq = 0u64;
+                    let can_clear_draft = tabs.active_id() != tab_id || !ui_state.address_bar_focused;
 
                     if let Some(tab) = tabs.tab_mut(tab_id) {
                         tab.is_loading = started;
@@ -781,12 +785,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             tab.youtube_logs.clear();
                             tab.last_failed_url = None;
                         }
-                        if !norm_url.is_empty()
-                            && !norm_url.starts_with("data:")
-                            && !(norm_url == "about:blank" && tab.url != "about:blank")
-                        {
-                            tab.url = norm_url.clone();
-                        }
+                        apply_committed_tab_url(tab, &norm_url, can_clear_draft);
                         tab_nav_seq = tab.nav_seq;
                         if let Some(wv) = tab.webview.as_ref() {
                             tab.can_go_back = wv.can_go_back().unwrap_or(false);
@@ -864,6 +863,66 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         platform.bring_to_front(&sidebar_wv);
                     }
                     update_window_title(&window, tabs.active_tab(), env.active_profile_display_name().as_deref());
+                    push_all_ui(
+                        &tabs,
+                        &ui_state,
+                        &env,
+                        &toolbar_wv,
+                        &sidebar_wv,
+                        &overlay_wv,
+                        current_theme,
+                        platform.as_ref(),
+                    );
+                }
+                AppEvent::UrlChanged {
+                    profile_id,
+                    tab_id,
+                    url,
+                    can_go_back,
+                    can_go_forward,
+                    is_new_document,
+                } => {
+                    let norm_url = normalize_internal_url(&url);
+                    if profile_id != env.active_profile_id {
+                        if let Some(target_tabs) = env.tabs_for_profile_mut(&profile_id, &mut tabs)
+                            && let Some(tab) = target_tabs.tab_mut(tab_id)
+                        {
+                            tab.can_go_back = can_go_back;
+                            tab.can_go_forward = can_go_forward;
+                            apply_committed_tab_url(tab, &norm_url, true);
+                        }
+                        return;
+                    }
+
+                    let can_clear_draft = tabs.active_id() != tab_id || !ui_state.address_bar_focused;
+                    let mut spa_visit: Option<(String, String)> = None;
+                    let mut url_changed = false;
+                    if let Some(tab) = tabs.tab_mut(tab_id) {
+                        tab.can_go_back = can_go_back;
+                        tab.can_go_forward = can_go_forward;
+                        url_changed = apply_committed_tab_url(tab, &norm_url, can_clear_draft);
+                        if url_changed {
+                            tab.last_failed_url = None;
+                            if !is_new_document && !tab.is_new_tab() {
+                                spa_visit = Some((tab.url.clone(), tab.title.clone()));
+                            }
+                        }
+                    }
+
+                    if let Some((u, t)) = spa_visit {
+                        env.storage.record_visit(&u, &t);
+                        persist_session(&env, &tabs);
+                    } else if url_changed {
+                        persist_session(&env, &tabs);
+                    }
+
+                    if tabs.active_id() == tab_id {
+                        update_window_title(
+                            &window,
+                            tabs.active_tab(),
+                            env.active_profile_display_name().as_deref(),
+                        );
+                    }
                     push_all_ui(
                         &tabs,
                         &ui_state,
@@ -1799,6 +1858,7 @@ fn handle_ui_command(
             set_background_blur(tabs, sidebar_wv, false);
             if let Some(target) = resolve_omnibox_input(&input, env.settings.search_engine) {
                 let tab = tabs.active_tab_mut();
+                tab.omnibox_draft = None;
                 tab.url = target.clone();
                 tab.is_loading = true;
                 tab.is_sleeping = false;
@@ -1823,12 +1883,14 @@ fn handle_ui_command(
             }
         }
         UiCommand::Back => {
+            tabs.active_tab_mut().omnibox_draft = None;
             if let Some(wv) = tabs.active_tab().webview.as_ref()
                 && wv.can_go_back().unwrap_or(false) {
                     let _ = wv.go_back();
                 }
         }
         UiCommand::Forward => {
+            tabs.active_tab_mut().omnibox_draft = None;
             if let Some(wv) = tabs.active_tab().webview.as_ref()
                 && wv.can_go_forward().unwrap_or(false) {
                     let _ = wv.go_forward();
@@ -1836,6 +1898,7 @@ fn handle_ui_command(
         }
         UiCommand::ReloadOrStop => {
             let tab = tabs.active_tab_mut();
+            tab.omnibox_draft = None;
             let retry_url = tab.last_failed_url.take();
             if let Some(wv) = tab.webview.as_ref() {
                 if tab.is_loading {
@@ -1896,6 +1959,7 @@ fn handle_ui_command(
                 tabs.active_tab(),
                 env.active_profile_display_name().as_deref(),
             );
+            sync_overlay_visibility(window, ui_state, &env.settings, overlay_wv, platform);
             push_all_ui(
                 tabs,
                 ui_state,
@@ -1940,7 +2004,12 @@ fn handle_ui_command(
                     platform,
                 );
                 persist_session(env, tabs);
-                update_window_title(window, tabs.active_tab(), env.active_profile_display_name().as_deref());
+                update_window_title(
+                    window,
+                    tabs.active_tab(),
+                    env.active_profile_display_name().as_deref(),
+                );
+                sync_overlay_visibility(window, ui_state, &env.settings, overlay_wv, platform);
                 push_all_ui(
                     tabs,
                     ui_state,
@@ -2082,6 +2151,7 @@ fn handle_ui_command(
                 tabs.active_tab(),
                 env.active_profile_display_name().as_deref(),
             );
+            sync_overlay_visibility(window, ui_state, &env.settings, overlay_wv, platform);
             push_all_ui(
                 tabs,
                 ui_state,
@@ -2533,6 +2603,12 @@ fn handle_ui_command(
                 ui_state.selected_sug_idx = None;
                 ui_state.online_sug_terms.clear();
             } else {
+                let (committed, _) = tabs.active_tab().display_url();
+                tabs.active_tab_mut().omnibox_draft = if query == committed {
+                    None
+                } else {
+                    Some(query.clone())
+                };
                 ui_state.selected_sug_idx = None;
                 ui_state.online_sug_query = query.clone();
                 ui_state.online_sug_terms.clear();
@@ -2569,6 +2645,16 @@ fn handle_ui_command(
                     });
                 }
             }
+            sync_overlay_visibility(window, ui_state, &env.settings, overlay_wv, platform);
+            push_overlay_state(tabs, ui_state, env, overlay_wv, current_theme, platform);
+            push_toolbar_state(tabs, ui_state, env, toolbar_wv, current_theme, platform);
+        }
+        UiCommand::ClearAddressDraft => {
+            tabs.active_tab_mut().omnibox_draft = None;
+            ui_state.address_bar_focused = false;
+            ui_state.suggestions = None;
+            ui_state.selected_sug_idx = None;
+            ui_state.online_sug_terms.clear();
             sync_overlay_visibility(window, ui_state, &env.settings, overlay_wv, platform);
             push_overlay_state(tabs, ui_state, env, overlay_wv, current_theme, platform);
             push_toolbar_state(tabs, ui_state, env, toolbar_wv, current_theme, platform);
@@ -2781,6 +2867,7 @@ fn handle_shortcut(
         }
         BrowserShortcut::Reload => {
             let tab = tabs.active_tab_mut();
+            tab.omnibox_draft = None;
             let retry_url = tab.last_failed_url.take();
             if let Some(wv) = tab.webview.as_ref() {
                 tab.is_loading = true;
@@ -2804,12 +2891,14 @@ fn handle_shortcut(
             );
         }
         BrowserShortcut::Back => {
+            tabs.active_tab_mut().omnibox_draft = None;
             if let Some(wv) = tabs.active_tab().webview.as_ref()
                 && wv.can_go_back().unwrap_or(false) {
                     let _ = wv.go_back();
                 }
         }
         BrowserShortcut::Forward => {
+            tabs.active_tab_mut().omnibox_draft = None;
             if let Some(wv) = tabs.active_tab().webview.as_ref()
                 && wv.can_go_forward().unwrap_or(false) {
                     let _ = wv.go_forward();
@@ -3539,6 +3628,7 @@ fn create_page_webview(
     #[cfg(not(target_os = "windows"))]
     let _ = theme;
     let load_proxy = env.proxy.clone();
+    let url_proxy = env.proxy.clone();
     let title_proxy = env.proxy.clone();
     let sc_proxy = env.proxy.clone();
     let fav_proxy = env.proxy.clone();
@@ -3557,6 +3647,7 @@ fn create_page_webview(
     let proto_exts = Arc::clone(&env.extensions_cache);
     let proto_proxy = env.proxy.clone();
     let pid_load = env.active_profile_id.clone();
+    let pid_url = env.active_profile_id.clone();
     let pid_title = env.active_profile_id.clone();
     let pid_fav = env.active_profile_id.clone();
     let pid_audio = env.active_profile_id.clone();
@@ -3636,6 +3727,16 @@ fn create_page_webview(
     let pid_dl = env.active_profile_id.clone();
     let pid_perm = env.active_profile_id.clone();
     let callbacks = PageLifecycleCallbacks {
+        on_url_changed: Box::new(move |url, can_go_back, can_go_forward, is_new_document| {
+            let _ = url_proxy.send_event(AppEvent::UrlChanged {
+                profile_id: pid_url.clone(),
+                tab_id,
+                url,
+                can_go_back,
+                can_go_forward,
+                is_new_document,
+            });
+        }),
         on_favicon: Box::new(move |favicon| {
             let _ = fav_proxy.send_event(AppEvent::FaviconChanged {
                 profile_id: pid_fav.clone(),
@@ -4732,7 +4833,9 @@ fn push_toolbar_state(
         .and_then(|g| g.get(&env.active_profile_id).map(|p| p.name.clone()))
         .unwrap_or_else(|| "Personal".to_string());
     let state = ToolbarState {
+        tab_id: tab.id,
         url: display_url,
+        draft: tab.omnibox_draft.clone(),
         is_new_tab,
         is_loading: tab.is_loading,
         can_go_back: tab.can_go_back,
@@ -4978,6 +5081,29 @@ fn exit_fullscreen_and_reset_wheel(
         ui_state.profile_wheel_open = false;
         set_background_blur(tabs, sidebar_wv, false);
     }
+    ui_state.address_bar_focused = false;
+    ui_state.suggestions = None;
+    ui_state.selected_sug_idx = None;
+    ui_state.online_sug_terms.clear();
+}
+
+/// Applies a resolved/committed URL to a tab, skipping transient data/blank pages,
+/// and clearing any stale omnibox draft when allowed. Returns true if `tab.url` changed.
+fn apply_committed_tab_url(tab: &mut Tab, norm_url: &str, allow_clear_draft: bool) -> bool {
+    if norm_url.is_empty()
+        || norm_url.starts_with("data:")
+        || (norm_url == "about:blank" && tab.url != "about:blank")
+    {
+        return false;
+    }
+    let changed = tab.url != norm_url;
+    if changed {
+        tab.url = norm_url.to_string();
+        if allow_clear_draft {
+            tab.omnibox_draft = None;
+        }
+    }
+    changed
 }
 
 fn shared_latest_sug_seq() -> &'static AtomicU64 {
@@ -5768,5 +5894,40 @@ mod tests {
         );
         assert_eq!(extract_edge_extension_id("https://evil.example/abc"), None);
         assert_eq!(extract_edge_extension_id("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), None);
+    }
+
+    #[test]
+    fn updates_committed_url_and_manages_omnibox_draft() {
+        let mut tab = Tab::new(1, "https://www.instagram.com/direct/inbox/".to_string());
+        tab.omnibox_draft = Some("partial query".to_string());
+
+        // Same URL or transient data/blank URLs must not clobber URL or draft.
+        assert!(!apply_committed_tab_url(
+            &mut tab,
+            "https://www.instagram.com/direct/inbox/",
+            true
+        ));
+        assert_eq!(tab.omnibox_draft.as_deref(), Some("partial query"));
+        assert!(!apply_committed_tab_url(&mut tab, "data:text/html,err", true));
+        assert!(!apply_committed_tab_url(&mut tab, "about:blank", true));
+        assert_eq!(tab.url, "https://www.instagram.com/direct/inbox/");
+        assert_eq!(tab.omnibox_draft.as_deref(), Some("partial query"));
+
+        // Navigating to a new SPA route updates tab.url while respecting allow_clear_draft.
+        assert!(apply_committed_tab_url(
+            &mut tab,
+            "https://www.instagram.com/direct/t/12345/",
+            false
+        ));
+        assert_eq!(tab.url, "https://www.instagram.com/direct/t/12345/");
+        assert_eq!(tab.omnibox_draft.as_deref(), Some("partial query"));
+
+        assert!(apply_committed_tab_url(
+            &mut tab,
+            "https://www.instagram.com/reels/",
+            true
+        ));
+        assert_eq!(tab.url, "https://www.instagram.com/reels/");
+        assert_eq!(tab.omnibox_draft, None);
     }
 }

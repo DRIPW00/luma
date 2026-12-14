@@ -78,6 +78,7 @@ pub struct PermissionPromptRequest {
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub struct PageLifecycleCallbacks {
+    pub on_url_changed: Box<dyn Fn(String, bool, bool, bool) + Send + Sync>,
     pub on_favicon: Box<dyn Fn(Option<String>) + Send + Sync>,
     pub on_audio_changed: Box<dyn Fn(bool) + Send + Sync>,
     pub on_open_in_new_tab: Box<dyn Fn(String) + Send + Sync>,

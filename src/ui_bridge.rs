@@ -61,6 +61,7 @@ pub enum UiCommand {
     DeleteProfile { id: String },
     DismissOverlay,
     AddressBarInput { query: String, focused: bool },
+    ClearAddressDraft,
     SuggestionStep { delta: i8 },
     DragWindow,
     WindowControl { action: WindowAction },
@@ -101,7 +102,9 @@ pub struct TabSnapshot {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolbarState {
+    pub tab_id: TabId,
     pub url: String,
+    pub draft: Option<String>,
     pub is_new_tab: bool,
     pub is_loading: bool,
     pub can_go_back: bool,
@@ -336,6 +339,13 @@ mod tests {
         )
         .expect("valid suggestion step");
         assert_eq!(step, UiCommand::SuggestionStep { delta: 1 });
+
+        let clear = parse_ui_command(
+            "lumen://localhost/__ui/toolbar",
+            r#"{"type":"clear_address_draft"}"#,
+        )
+        .expect("valid clear draft");
+        assert_eq!(clear, UiCommand::ClearAddressDraft);
     }
 
     #[test]

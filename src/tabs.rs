@@ -44,6 +44,7 @@ pub struct Tab {
     pub zoom_factor: f64,
     pub scroll_x: f64,
     pub scroll_y: f64,
+    pub omnibox_draft: Option<String>,
     pub last_active: Instant,
     pub webview: Option<WebView>,
 }
@@ -73,6 +74,7 @@ impl Tab {
             zoom_factor: 1.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            omnibox_draft: None,
             last_active: Instant::now(),
             webview: None,
         }

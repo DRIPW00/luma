@@ -1,6 +1,6 @@
 [package]
 name = "lumen"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2024"
 rust-version = "1.92"
 description = "Lumen — A minimal, fast, macOS-style desktop browser built in Rust with tao and wry."
