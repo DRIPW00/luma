@@ -25,6 +25,7 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 url = "2.5.9"
 dirs = "7.0.0"
 flate2 = "1.1"
+sha2 = "0.11"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39.1"

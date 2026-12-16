@@ -3,6 +3,7 @@
 //! Unpacking is strict: anything that would leave a partial or altered extension
 //! on disk is an error.
 
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
@@ -59,6 +60,66 @@ fn zip_payload(data: &[u8]) -> Result<&[u8], String> {
     };
     data.get(start..)
         .ok_or_else(|| "Truncated CRX archive".to_string())
+}
+
+fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *data.get(*pos)?;
+        *pos += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The length-delimited fields of a protobuf message as `(field number, bytes)`.
+/// Stops at the first field of any other wire type except varint.
+fn proto_fields(data: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let tag = read_varint(data, &mut pos)?;
+            match tag & 7 {
+                0 => {
+                    read_varint(data, &mut pos)?;
+                }
+                2 => {
+                    let len = usize::try_from(read_varint(data, &mut pos)?).ok()?;
+                    let value = data.get(pos..pos.checked_add(len)?)?;
+                    pos += len;
+                    return Some((tag >> 3, value));
+                }
+                _ => return None,
+            }
+        }
+    })
+}
+
+/// The extension ID Chromium derives from a public key.
+fn id_from_key(public_key: &[u8]) -> String {
+    Sha256::digest(public_key)[..16]
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 0x0f])
+        .map(|nibble| char::from(b'a' + nibble))
+        .collect()
+}
+
+/// Returns the public key in a CRX3 header that belongs to `extension_id`.
+pub(super) fn crx3_public_key<'a>(data: &'a [u8], extension_id: &str) -> Option<&'a [u8]> {
+    if !data.starts_with(b"Cr24") || u32_at(data, 4) != Ok(3) {
+        return None;
+    }
+    let header_len = u32_at(data, 8).ok()? as usize;
+    let header = data.get(12..12usize.checked_add(header_len)?)?;
+    proto_fields(header)
+        // Fields 2 and 3 are the RSA and ECDSA key proofs.
+        .filter(|(field, _)| matches!(field, 2 | 3))
+        .filter_map(|(_, proof)| proto_fields(proof).find(|(field, _)| *field == 1))
+        .map(|(_, key)| key)
+        .find(|key| id_from_key(key) == extension_id)
 }
 
 fn decode_name(raw: &[u8], flags: u16) -> Result<String, String> {
@@ -347,6 +408,31 @@ mod tests {
             std::fs::read(dir.join("js/background.js")).unwrap(),
             b"console.log(1);"
         );
+    }
+
+    #[test]
+    fn finds_the_header_key_that_matches_the_extension_id() {
+        let proof = |key: &[u8]| {
+            let mut p = vec![0x0a, key.len() as u8];
+            p.extend_from_slice(key);
+            p
+        };
+        let mut header = Vec::new();
+        for key in [&b"other key"[..], &b"publisher key"[..]] {
+            let p = proof(key);
+            header.extend_from_slice(&[0x12, p.len() as u8]);
+            header.extend_from_slice(&p);
+        }
+        let mut crx = b"Cr24".to_vec();
+        crx.extend_from_slice(&3u32.to_le_bytes());
+        crx.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        crx.extend_from_slice(&header);
+
+        let id = id_from_key(b"publisher key");
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|b| (b'a'..=b'p').contains(&b)));
+        assert_eq!(crx3_public_key(&crx, &id), Some(&b"publisher key"[..]));
+        assert_eq!(crx3_public_key(&crx, &"a".repeat(32)), None);
     }
 
     #[test]

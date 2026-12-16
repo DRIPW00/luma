@@ -1,7 +1,7 @@
 //! Edge Add-ons / Chrome Web Store integration: extension ID parsing, CRX download,
 //! and resolving an extension's options / popup page for the "Open" button.
 
-use super::crx::unpack_crx_zip_to_dir;
+use super::crx::{crx3_public_key, unpack_crx_zip_to_dir};
 use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -52,29 +52,51 @@ pub(super) fn extension_launch_url(ext_id: &str) -> Option<String> {
         .join("extensions")
         .join(ext_id.to_ascii_lowercase())
         .join("manifest.json");
-    let raw = std::fs::read_to_string(manifest_path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let rel = val
-        .get("options_ui")
-        .and_then(|o| o.get("page"))
-        .and_then(|v| v.as_str())
-        .or_else(|| val.get("options_page").and_then(|v| v.as_str()))
-        .or_else(|| {
-            val.get("action")
-                .and_then(|a| a.get("default_popup"))
-                .and_then(|v| v.as_str())
-        })
-        .or_else(|| {
-            val.get("browser_action")
-                .and_then(|a| a.get("default_popup"))
-                .and_then(|v| v.as_str())
-        })?
-        .trim()
-        .trim_start_matches('/');
-    if rel.is_empty() || rel.contains("..") || rel.contains('\\') {
-        return None;
-    }
-    Some(format!("chrome-extension://{}/{rel}", ext_id.to_ascii_lowercase()))
+    let manifest = parse_manifest(&std::fs::read_to_string(manifest_path).ok()?)?;
+    let page = launch_page(&manifest)?;
+    Some(format!("chrome-extension://{}/{page}", ext_id.to_ascii_lowercase()))
+}
+
+fn parse_manifest(raw: &str) -> Option<serde_json::Value> {
+    // Chromium accepts a UTF-8 byte order mark; serde_json does not.
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+/// The options page, or failing that the toolbar popup, named by a manifest.
+fn launch_page(manifest: &serde_json::Value) -> Option<String> {
+    [
+        "/options_ui/page",
+        "/options_page",
+        "/action/default_popup",
+        "/browser_action/default_popup",
+    ]
+    .iter()
+    .filter_map(|pointer| manifest.pointer(pointer)?.as_str())
+    .map(|page| page.trim().trim_start_matches('/'))
+    .find(|page| {
+        !page.is_empty() && !page.contains('\\') && !page.split('/').any(|part| part == "..")
+    })
+    .map(str::to_string)
+}
+
+/// Writes the store's public key into the manifest so that the unpacked
+/// extension keeps its store ID instead of getting one based on its folder.
+fn add_manifest_key(dir: &std::path::Path, public_key: &[u8]) -> Result<(), String> {
+    let path = dir.join("manifest.json");
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("Reading manifest failed: {e}"))?;
+    let Some(mut manifest) = parse_manifest(&raw) else {
+        // Chromium also allows comments in manifests; leave such a file as it is.
+        return Ok(());
+    };
+    let Some(fields) = manifest.as_object_mut() else {
+        return Err("manifest.json is not a JSON object".to_string());
+    };
+    fields.insert(
+        "key".to_string(),
+        crate::adblock_resources::encode_base64(public_key).into(),
+    );
+    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    std::fs::write(&path, bytes).map_err(|e| format!("Writing manifest failed: {e}"))
 }
 
 /// HTTP client for package downloads. Extension packages can be tens of megabytes,
@@ -157,6 +179,9 @@ pub(super) fn download_and_unpack_edge_crx(ext_id: &str, store: Store) -> Result
     if !dest.join("manifest.json").is_file() {
         return Err("Downloaded package did not contain manifest.json".to_string());
     }
+    if let Some(key) = crx3_public_key(&bytes, ext_id) {
+        add_manifest_key(&dest, key)?;
+    }
     Ok(dest)
 }
 
@@ -200,6 +225,20 @@ mod tests {
             "https://chromewebstore.google.com/detail/abcdefghijklmnopabcdefghijklmnop/{ID}"
         );
         assert_eq!(parsed(&url), Some((ID.to_string(), Store::Chrome)));
+    }
+
+    #[test]
+    fn launch_page_skips_empty_and_unsafe_entries() {
+        let page = |json: &str| launch_page(&parse_manifest(json)?);
+        assert_eq!(
+            page(r#"{"options_ui":{"page":""},"action":{"default_popup":"/popup.html"}}"#),
+            Some("popup.html".to_string())
+        );
+        assert_eq!(
+            page("\u{feff}{\"options_page\":\"options..html\"}"),
+            Some("options..html".to_string())
+        );
+        assert_eq!(page(r#"{"options_page":"a/../../b.html"}"#), None);
     }
 
     #[test]
