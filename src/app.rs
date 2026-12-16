@@ -3823,7 +3823,8 @@ fn create_page_webview(
         builder = builder
             .with_theme(to_wry_theme(theme))
             .with_additional_browser_args(LOW_RESOURCE_BROWSER_ARGS)
-            .with_browser_extensions_enabled(true);
+            .with_browser_extensions_enabled(true)
+            .with_initialization_script(crate::platform::STORE_HELPER_JS);
         if let Some(pname) = env.active_profile_webview_name() {
             builder = builder.with_profile_name(pname);
         }

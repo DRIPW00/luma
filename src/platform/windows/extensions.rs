@@ -1,6 +1,5 @@
 //! WebView2 browser-extension backend: list, install, enable/disable and remove
-//! extensions on a WebView2 profile, plus the Edge Add-ons / Chrome Web Store
-//! compatibility script injected into page WebViews.
+//! extensions on a WebView2 profile, and receive install requests from store pages.
 //!
 //! Every entry point calls its `on_done` callback exactly once, including when the
 //! WebView2 call itself fails and its completion handler will never run.
@@ -25,9 +24,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{BOOL, HSTRING, Interface, PWSTR};
 use wry::{WebView, WebViewExtWindows};
-
-/// Document-start script that adapts Edge Add-ons / Chrome Web Store pages to Lumen.
-pub(super) const EDGE_ADDONS_COMPAT_JS: &str = include_str!("edge_addons_compat.js");
 
 const API_UNAVAILABLE: &str = "WebView2 profile extensions API unavailable";
 

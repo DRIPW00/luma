@@ -542,14 +542,6 @@ impl PlatformBackend for WindowsBackend {
         let core = webview.webview();
         let env = webview.environment();
 
-        // Register store compatibility at WebView creation so document-start scripts always
-        // run on the initial navigation to Edge Add-ons / Chrome Web Store.
-        {
-            let compat_h = HSTRING::from(extensions::EDGE_ADDONS_COMPAT_JS);
-            unsafe {
-                let _ = core.AddScriptToExecuteOnDocumentCreated(&compat_h, None);
-            }
-        }
         extensions::listen_for_store_installs(&core, callbacks.on_store_install)?;
 
         // 1. Audio state observer

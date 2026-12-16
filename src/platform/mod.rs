@@ -7,6 +7,12 @@ use std::sync::Arc;
 use tao::window::{Theme, Window};
 use wry::WebView;
 
+/// Script that adapts the Edge Add-ons and Chrome Web Store pages to Lumen.
+/// It has to be given to the WebView builder, so that it is in place before the
+/// first page loads.
+#[cfg(target_os = "windows")]
+pub const STORE_HELPER_JS: &str = include_str!("windows/edge_addons_compat.js");
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
