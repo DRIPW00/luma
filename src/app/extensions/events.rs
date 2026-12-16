@@ -26,8 +26,8 @@ pub(in crate::app) fn handle(
                 None => done(Err(NO_ACTIVE_PAGE.to_string())),
             }
         }
-        ExtensionEvent::Install { path } => {
-            let done = op_done(env);
+        ExtensionEvent::Install { op_id, path } => {
+            let done = op_done(env, op_id);
             match tabs.active_tab().webview.as_ref() {
                 Some(wv) => platform.install_extension(
                     wv,
@@ -37,43 +37,41 @@ pub(in crate::app) fn handle(
                 None => done(Err(NO_ACTIVE_PAGE.to_string())),
             }
         }
-        ExtensionEvent::Toggle { id, enabled } => {
-            let done = op_done(env);
+        ExtensionEvent::Toggle { op_id, id, enabled } => {
+            let done = op_done(env, op_id);
             match tabs.active_tab().webview.as_ref() {
                 Some(wv) => platform.set_extension_enabled(wv, &id, enabled, done),
                 None => done(Err(NO_ACTIVE_PAGE.to_string())),
             }
         }
-        ExtensionEvent::Remove { id } => {
-            let done = op_done(env);
+        ExtensionEvent::Remove { op_id, id } => {
+            let done = op_done(env, op_id);
             match tabs.active_tab().webview.as_ref() {
                 Some(wv) => platform.remove_extension(wv, &id, done),
                 None => done(Err(NO_ACTIVE_PAGE.to_string())),
             }
         }
-        ExtensionEvent::OpDone(res) => {
-            if let Err(err) = res {
-                if let Ok(mut g) = env.extensions_cache.lock() {
-                    g.last_error = Some(err);
-                }
-                refresh_extensions_tabs(tabs);
-            } else {
-                if let Ok(mut g) = env.extensions_cache.lock() {
-                    g.last_error = None;
-                }
+        ExtensionEvent::OpDone { op_id, result } => {
+            let succeeded = result.is_ok();
+            if let Ok(mut state) = env.extensions_cache.lock() {
+                state.finish_op(op_id, result);
+            }
+            if succeeded {
+                // The refreshed list triggers the page update.
                 let _ = env
                     .proxy
                     .send_event(AppEvent::Extension(ExtensionEvent::Sync));
             }
+            refresh_extensions_tabs(tabs);
         }
         ExtensionEvent::Updated(res) => {
-            if let Ok(mut g) = env.extensions_cache.lock() {
+            if let Ok(mut state) = env.extensions_cache.lock() {
                 match res {
                     Ok(items) => {
-                        g.items = items;
-                        g.last_error = None;
+                        state.items = items;
+                        state.list_error = None;
                     }
-                    Err(err) => g.last_error = Some(err),
+                    Err(err) => state.list_error = Some(err),
                 }
             }
             refresh_extensions_tabs(tabs);
@@ -84,10 +82,10 @@ pub(in crate::app) fn handle(
 const NO_ACTIVE_PAGE: &str = "No active page to apply the extension change to. Try again.";
 
 /// Builds the callback that posts an install / toggle / remove result back to the app loop.
-fn op_done(env: &BrowserEnv) -> Box<dyn FnOnce(Result<(), String>) + Send> {
+fn op_done(env: &BrowserEnv, op_id: u64) -> Box<dyn FnOnce(Result<(), String>) + Send> {
     let p = env.proxy.clone();
-    Box::new(move |res| {
-        let _ = p.send_event(AppEvent::Extension(ExtensionEvent::OpDone(res)));
+    Box::new(move |result| {
+        let _ = p.send_event(AppEvent::Extension(ExtensionEvent::OpDone { op_id, result }));
     })
 }
 
