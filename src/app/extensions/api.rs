@@ -135,19 +135,15 @@ fn install_from_store(
         target: String,
     }
     let parsed: InstallEdgeReq = read_body(req)?;
-    let Some(ext_id) = extract_edge_extension_id(&parsed.target) else {
+    let Some((ext_id, store)) = extract_edge_extension_id(&parsed.target) else {
         return Err(error_response(
             400,
             "Enter a valid Edge Add-ons / Chrome Web Store URL or 32-character extension ID",
         ));
     };
-    let prefer_cws = parsed
-        .target
-        .to_ascii_lowercase()
-        .contains("chromewebstore.google.com");
     let (op_id, response) = begin_op(cache)?;
     let p = proxy.clone();
-    std::thread::spawn(move || match download_and_unpack_edge_crx(&ext_id, prefer_cws) {
+    std::thread::spawn(move || match download_and_unpack_edge_crx(&ext_id, store) {
         Ok(dir) => send(
             &p,
             ExtensionEvent::Install {

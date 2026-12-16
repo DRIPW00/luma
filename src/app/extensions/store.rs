@@ -7,24 +7,41 @@ use std::path::PathBuf;
 use std::time::Duration;
 use url::Url;
 
+const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
+
 fn is_crx_id_segment(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| matches!(b, b'a'..=b'p' | b'A'..=b'P'))
 }
 
-pub(super) fn extract_edge_extension_id(raw: &str) -> Option<String> {
+/// Which store a package should be requested from first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Store {
+    Edge,
+    Chrome,
+}
+
+/// Reads an extension ID from a bare ID or a store detail page URL.
+pub(super) fn extract_edge_extension_id(raw: &str) -> Option<(String, Store)> {
     let trimmed = raw.trim();
     if is_crx_id_segment(trimmed) {
-        return Some(trimmed.to_ascii_lowercase());
+        return Some((trimmed.to_ascii_lowercase(), Store::Edge));
     }
     let parsed = Url::parse(trimmed).ok()?;
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    if host != "microsoftedge.microsoft.com" && host != "chromewebstore.google.com" {
-        return None;
-    }
-    parsed
-        .path_segments()?
-        .find(|seg| is_crx_id_segment(seg))
-        .map(|s| s.to_ascii_lowercase())
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    let store = match parsed.host_str()?.to_ascii_lowercase().as_str() {
+        "microsoftedge.microsoft.com" => Store::Edge,
+        "chromewebstore.google.com" => Store::Chrome,
+        // Links to the previous Chrome Web Store address are still common.
+        "chrome.google.com" if segments.first() == Some(&"webstore") => Store::Chrome,
+        _ => return None,
+    };
+    // Detail pages are `…/detail/<slug>/<id>` or `…/detail/<id>`.
+    let after = &segments[segments.iter().position(|s| *s == "detail")? + 1..];
+    [after.get(1), after.first()]
+        .into_iter()
+        .flatten()
+        .find(|segment| is_crx_id_segment(segment))
+        .map(|id| (id.to_ascii_lowercase(), store))
 }
 
 pub(super) fn extension_launch_url(ext_id: &str) -> Option<String> {
@@ -82,19 +99,29 @@ fn fetch_crx_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
         .call()
         .map_err(|e| format!("Store download failed: {e}"))?;
+    read_package(resp.body_mut().as_reader(), MAX_PACKAGE_BYTES)
+}
+
+/// Reads a downloaded package, rejecting one that is too large or is not a CRX / ZIP.
+fn read_package(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take(64 * 1024 * 1024)
+    reader
+        .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("CRX read failed: {e}"))?;
-    if !bytes.starts_with(b"Cr24") && !bytes.windows(4).any(|w| w == b"PK\x03\x04") {
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "Extension package is larger than {} MB",
+            limit / (1024 * 1024)
+        ));
+    }
+    if !bytes.starts_with(b"Cr24") && !bytes.starts_with(b"PK\x03\x04") {
         return Err("Store returned an invalid extension package".to_string());
     }
     Ok(bytes)
 }
 
-pub(super) fn download_and_unpack_edge_crx(ext_id: &str, prefer_cws: bool) -> Result<PathBuf, String> {
+pub(super) fn download_and_unpack_edge_crx(ext_id: &str, store: Store) -> Result<PathBuf, String> {
     let edge_url = format!(
         "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&prod=edgecrx&prodchannel=&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
     );
@@ -102,23 +129,24 @@ pub(super) fn download_and_unpack_edge_crx(ext_id: &str, prefer_cws: bool) -> Re
         "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.0.0&acceptformat=crx2,crx3&x=id%3D{ext_id}%26uc"
     );
     let agent = build_store_agent();
-    let urls = if prefer_cws {
-        [cws_url, edge_url]
-    } else {
-        [edge_url, cws_url]
+    let edge = ("Edge Add-ons", edge_url);
+    let chrome = ("Chrome Web Store", cws_url);
+    let sources = match store {
+        Store::Edge => [edge, chrome],
+        Store::Chrome => [chrome, edge],
     };
     let mut bytes = None;
-    let mut last_err = String::from("Extension download failed");
-    for u in urls {
-        match fetch_crx_bytes(&agent, &u) {
+    let mut errors = Vec::new();
+    for (name, url) in sources {
+        match fetch_crx_bytes(&agent, &url) {
             Ok(b) => {
                 bytes = Some(b);
                 break;
             }
-            Err(err) => last_err = err,
+            Err(err) => errors.push(format!("{name}: {err}")),
         }
     }
-    let bytes = bytes.ok_or(last_err)?;
+    let bytes = bytes.ok_or_else(|| errors.join("; "))?;
 
     let dest = crate::app::app_data_root().join("extensions").join(ext_id);
     if dest.exists() {
@@ -136,19 +164,48 @@ pub(super) fn download_and_unpack_edge_crx(ext_id: &str, prefer_cws: bool) -> Re
 mod tests {
     use super::*;
 
+    const ID: &str = "cjpalhdlnbpafiamejdnhcphjbkeiagm";
+
+    fn parsed(url: &str) -> Option<(String, Store)> {
+        extract_edge_extension_id(url)
+    }
+
     #[test]
     fn extracts_edge_extension_id_from_url_or_bare_id() {
+        assert_eq!(parsed(ID), Some((ID.to_string(), Store::Edge)));
         assert_eq!(
-            extract_edge_extension_id("odfafepnkmbhccpbejgmiehpchacaeak"),
-            Some("odfafepnkmbhccpbejgmiehpchacaeak".to_string())
+            parsed("https://microsoftedge.microsoft.com/addons/detail/ublock-origin/ODFAFEPNKMBHCCPBEJGMIEHPCHACAEAK?hl=en-US"),
+            Some(("odfafepnkmbhccpbejgmiehpchacaeak".to_string(), Store::Edge))
         );
-        assert_eq!(
-            extract_edge_extension_id(
-                "https://microsoftedge.microsoft.com/addons/detail/ublock-origin/ODFAFEPNKMBHCCPBEJGMIEHPCHACAEAK?hl=en-US"
-            ),
-            Some("odfafepnkmbhccpbejgmiehpchacaeak".to_string())
+        assert_eq!(parsed("https://evil.example/detail/x/cjpalhdlnbpafiamejdnhcphjbkeiagm"), None);
+        assert_eq!(parsed("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), None);
+    }
+
+    #[test]
+    fn accepts_chrome_store_layouts_including_the_old_address() {
+        let chrome = Some((ID.to_string(), Store::Chrome));
+        for url in [
+            format!("https://chromewebstore.google.com/detail/ublock-origin/{ID}"),
+            format!("https://chromewebstore.google.com/detail/{ID}"),
+            format!("https://chromewebstore.google.com/detail/ublock-origin/{ID}/reviews"),
+            format!("https://chrome.google.com/webstore/detail/ublock-origin/{ID}"),
+        ] {
+            assert_eq!(parsed(&url), chrome, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_slug_that_looks_like_an_id_is_not_taken_as_one() {
+        let url = format!(
+            "https://chromewebstore.google.com/detail/abcdefghijklmnopabcdefghijklmnop/{ID}"
         );
-        assert_eq!(extract_edge_extension_id("https://evil.example/abc"), None);
-        assert_eq!(extract_edge_extension_id("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), None);
+        assert_eq!(parsed(&url), Some((ID.to_string(), Store::Chrome)));
+    }
+
+    #[test]
+    fn rejects_oversized_and_non_package_downloads() {
+        assert!(read_package(&b"PK\x03\x04rest"[..], 8).is_ok());
+        assert!(read_package(&b"PK\x03\x04rest!"[..], 8).unwrap_err().contains("larger"));
+        assert!(read_package(&b"<html>PK\x03\x04"[..], 64).is_err());
     }
 }

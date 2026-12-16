@@ -328,7 +328,7 @@
       loadExtensions(true);
 
       const pendingTarget = new URLSearchParams(location.search).get("install");
-      if (pendingTarget && (/^[a-p]{32}$/i.test(pendingTarget) || /^https:\/\/(microsoftedge\.microsoft\.com|chromewebstore\.google\.com)\//i.test(pendingTarget))) {
+      if (pendingTarget && (/^[a-p]{32}$/i.test(pendingTarget) || /^https:\/\/(microsoftedge\.microsoft\.com|chromewebstore\.google\.com|chrome\.google\.com\/webstore)\//i.test(pendingTarget))) {
         history.replaceState(null, "", "/extensions");
         installFromEdge(pendingTarget);
       }
