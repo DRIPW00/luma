@@ -50,6 +50,9 @@ use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
 mod extensions;
 
+const PAGE_SWAP_DELAY: Duration = Duration::from_millis(150);
+const REVEAL_TIMEOUT: Duration = Duration::from_millis(1200);
+
 const TOOLBAR_HTML: &str = include_str!("assets/toolbar.html");
 const SIDEBAR_HTML: &str = include_str!("assets/sidebar.html");
 const OVERLAY_HTML: &str = include_str!("assets/overlay.html");
@@ -191,6 +194,15 @@ enum AppEvent {
     SettingsUpdated(BrowserSettings),
     DownloadsChanged,
     BookmarksChanged,
+    HideBackgroundTab {
+        profile_id: String,
+        tab_id: TabId,
+    },
+    DropClosedTabs,
+    /// A newly created page has loaded, or has taken long enough.
+    RevealTab {
+        tab_id: TabId,
+    },
     Extension(extensions::ExtensionEvent),
     ClearBrowsingData,
     SwitchProfile {
@@ -264,6 +276,10 @@ struct AppUiState {
     suggestions: Option<Vec<SuggestionItem>>,
     selected_sug_idx: Option<usize>,
     shield_panel_open: bool,
+    /// Closed tabs whose pages are still covering the next one.
+    closing_tabs: Vec<Tab>,
+    /// A new page still loading, and the tab left on top of it.
+    pending_reveal: std::cell::Cell<Option<(TabId, Option<TabId>)>>,
     find_bar_visible: bool,
     permission_queue: VecDeque<PermissionPromptPayload>,
     permission_owners: HashMap<u64, (String, TabId)>,
@@ -300,6 +316,8 @@ impl AppUiState {
             suggestions: None,
             selected_sug_idx: None,
             shield_panel_open: false,
+            closing_tabs: Vec::new(),
+            pending_reveal: Default::default(),
             find_bar_visible: false,
             permission_queue: VecDeque::new(),
             permission_owners: HashMap::new(),
@@ -588,6 +606,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         &env,
         platform.as_ref(),
     )?;
+    let _ = page_wv.set_visible(true);
     tabs.active_tab_mut().webview = Some(page_wv);
 
     let sidebar_wv = build_ui_webview(
@@ -731,6 +750,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     url,
                 } => {
                     let norm_url = normalize_internal_url(&url);
+                    if !started && profile_id == env.active_profile_id {
+                        send_later(&env.proxy, AppEvent::RevealTab { tab_id });
+                    }
                     if profile_id != env.active_profile_id {
                         if started
                             && !norm_url.is_empty()
@@ -1415,6 +1437,53 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         platform.as_ref(),
                     );
                     refresh_downloads_tabs(&tabs);
+                }
+                AppEvent::HideBackgroundTab { profile_id, tab_id } => {
+                    let profile_tabs = env.tabs_for_profile_mut(&profile_id, &mut tabs);
+                    // It may have been selected again in the meantime.
+                    if let Some(profile_tabs) = profile_tabs
+                        && profile_tabs.active_id() != tab_id
+                        && let Some(tab) = profile_tabs.tab(tab_id)
+                        && let Some(wv) = tab.webview.as_ref()
+                    {
+                        let _ = wv.set_visible(false);
+                        platform.set_low_memory_mode(wv, true);
+                        if !tab.is_playing_audio && !tab.is_loading {
+                            platform.set_suspended(wv, true);
+                        }
+                    }
+                }
+                AppEvent::DropClosedTabs => {
+                    // A closed page may still be covering one that is loading.
+                    if ui_state.pending_reveal.get().is_some() {
+                        send_later(&env.proxy, AppEvent::DropClosedTabs);
+                    } else {
+                        ui_state.closing_tabs.clear();
+                        platform.trim_process_memory();
+                    }
+                }
+                AppEvent::RevealTab { tab_id } => {
+                    let Some((waiting_id, cover_id)) = ui_state.pending_reveal.get() else {
+                        return;
+                    };
+                    if waiting_id != tab_id {
+                        return;
+                    }
+                    ui_state.pending_reveal.set(None);
+                    if tabs.active_id() == tab_id
+                        && let Some(wv) = tabs.active_tab().webview.as_ref()
+                    {
+                        platform.bring_to_front(wv);
+                        if !ui_state.is_fullscreen {
+                            platform.bring_to_front(&sidebar_wv);
+                        }
+                        if ui_state.needs_overlay_visible() {
+                            platform.bring_to_front(&overlay_wv);
+                        }
+                    }
+                    if let Some(cover_id) = cover_id {
+                        hide_later(&env, cover_id);
+                    }
                 }
                 AppEvent::BookmarksChanged => {
                     push_toolbar_state(
@@ -2135,7 +2204,9 @@ fn handle_ui_command(
         }
         UiCommand::CloseOtherTabs { id } => {
             let prev_active = tabs.active_id();
-            let _dropped = tabs.close_other_tabs(id);
+            // Kept until the next page has drawn, as when closing one tab.
+            ui_state.closing_tabs.extend(tabs.close_other_tabs(id));
+            send_later(&env.proxy, AppEvent::DropClosedTabs);
             if tabs.active_id() != prev_active {
                 switch_active_webview(
                     window,
@@ -3425,8 +3496,12 @@ fn close_tab_and_sync(
     let pid = env.active_profile_id.clone();
     cancel_pending_permissions_for_tab(ui_state, &pid, id, platform);
     exit_fullscreen_and_reset_wheel(window, tabs, ui_state, toolbar_wv, sidebar_wv, platform);
-    drop(dropped);
-    platform.trim_process_memory();
+
+    // Kept until the next page has drawn, so the closed one covers the gap.
+    if let Some(tab) = dropped {
+        ui_state.closing_tabs.push(tab);
+        send_later(&env.proxy, AppEvent::DropClosedTabs);
+    }
 
     match result {
         CloseResult::LastEmptyTab => {
@@ -3486,6 +3561,40 @@ fn close_tab_and_sync(
     );
 }
 
+/// Posts `event` once a newly shown page has had time to draw.
+fn send_later(proxy: &EventLoopProxy<AppEvent>, event: AppEvent) {
+    send_after(proxy, PAGE_SWAP_DELAY, event);
+}
+
+fn send_after(proxy: &EventLoopProxy<AppEvent>, delay: Duration, event: AppEvent) {
+    let proxy = proxy.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let _ = proxy.send_event(event);
+    });
+}
+
+fn hide_later(env: &BrowserEnv, tab_id: TabId) {
+    send_later(
+        &env.proxy,
+        AppEvent::HideBackgroundTab {
+            profile_id: env.active_profile_id.clone(),
+            tab_id,
+        },
+    );
+}
+
+/// Painted by a page view until the page itself draws.
+fn page_background(theme: Theme, is_private: bool) -> (u8, u8, u8, u8) {
+    if is_private {
+        (19, 21, 51, 255)
+    } else if matches!(theme, Theme::Dark) {
+        (30, 30, 30, 255)
+    } else {
+        (245, 245, 247, 255)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn switch_active_webview(
     window: &Window,
@@ -3500,17 +3609,6 @@ fn switch_active_webview(
     theme: Theme,
     platform: &dyn PlatformBackend,
 ) {
-    if let Some(pid) = prev_id
-        && pid != next_id
-            && let Some(prev_tab) = tabs.tab(pid)
-                && let Some(wv) = prev_tab.webview.as_ref() {
-                    let _ = wv.set_visible(false);
-                    platform.set_low_memory_mode(wv, true);
-                    if !prev_tab.is_playing_audio && !prev_tab.is_loading {
-                        platform.set_suspended(wv, true);
-                    }
-                }
-
     let pg_rect = page_rect(window, ui_state.is_fullscreen);
     let needs_create = tabs.tab(next_id).is_some_and(|t| t.webview.is_none());
 
@@ -3528,6 +3626,8 @@ fn switch_active_webview(
                 platform,
             ) {
                 Ok(wv) => {
+                    let _ = wv.set_visible(true);
+                    let _ = wv.focus();
                     tab.is_sleeping = false;
                     tab.webview = Some(wv);
                 }
@@ -3544,6 +3644,36 @@ fn switch_active_webview(
             let _ = wv.set_visible(true);
             let _ = wv.focus();
         }
+
+    // The window is transparent, so the page on screen is only hidden once the
+    // next one has drawn. If a page was still loading, the one covering it is
+    // what is on screen.
+    let waiting = ui_state.pending_reveal.take();
+    let on_screen = waiting.and_then(|(_, cover)| cover).or(prev_id);
+    let cover = on_screen
+        .filter(|&id| id != next_id)
+        .and_then(|id| tabs.tab(id))
+        .or_else(|| ui_state.closing_tabs.last())
+        .and_then(|t| t.webview.as_ref());
+
+    let mut hide = [prev_id, waiting.and_then(|(_, cover)| cover)];
+    if needs_create && let Some(cover) = cover {
+        // Stay on top until the new page has loaded.
+        platform.bring_to_front(cover);
+        let cover_id = on_screen.filter(|&id| id != next_id);
+        ui_state.pending_reveal.set(Some((next_id, cover_id)));
+        hide.iter_mut().for_each(|id| *id = id.filter(|&id| Some(id) != cover_id));
+        send_after(
+            &env.proxy,
+            REVEAL_TIMEOUT,
+            AppEvent::RevealTab { tab_id: next_id },
+        );
+    } else if let Some(wv) = tabs.tab(next_id).and_then(|t| t.webview.as_ref()) {
+        platform.bring_to_front(wv);
+    }
+    for tab_id in hide.into_iter().flatten().filter(|&id| id != next_id) {
+        hide_later(env, tab_id);
+    }
 
     if ui_state.is_sidebar_expanded(tabs) {
         let _ = sidebar_wv.set_bounds(sidebar_rect(window, true));
@@ -3646,8 +3776,6 @@ fn create_page_webview(
     env: &BrowserEnv,
     platform: &dyn PlatformBackend,
 ) -> Result<WebView, Box<dyn std::error::Error>> {
-    #[cfg(not(target_os = "windows"))]
-    let _ = theme;
     let load_proxy = env.proxy.clone();
     let url_proxy = env.proxy.clone();
     let title_proxy = env.proxy.clone();
@@ -3678,9 +3806,13 @@ fn create_page_webview(
     let pid_crash = env.active_profile_id.clone();
     let pid_blk = env.active_profile_id.clone();
 
+    // Created hidden: a visible view draws nothing until its engine is ready,
+    // which would leave a see-through hole in the transparent window.
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut builder = WebViewBuilder::new_with_web_context(web_context)
         .with_bounds(bounds)
+        .with_visible(false)
+        .with_background_color(page_background(theme, env.is_effective_private()))
         .with_incognito(env.is_effective_private());
 
     #[cfg(target_os = "windows")]
