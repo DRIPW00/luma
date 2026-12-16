@@ -1,7 +1,10 @@
 //! Per-profile record of installed extensions and the folders they are loaded from.
 //!
-//! Every install goes into a new folder, so a running extension's files are never
-//! rewritten: `<profile dir>/installed_extensions/<key>/<version>-<time>/`.
+//! Every store install goes into a new folder, so a running extension's files are
+//! never rewritten: `<profile dir>/installed_extensions/<key>/<version>-<time>/`.
+//!
+//! Folder installs are loaded where they are. An extension without a `key` gets
+//! its ID from its path, so copying it would change the ID and lose its saved data.
 
 use super::store::{launch_page, parse_manifest};
 use serde::{Deserialize, Serialize};
@@ -11,8 +14,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const INSTALL_DIR: &str = "installed_extensions";
 const REGISTRY_FILE: &str = "extensions.json";
-const MAX_COPY_BYTES: u64 = 200 * 1024 * 1024;
-const MAX_COPY_FILES: usize = 20_000;
 
 /// Where an extension came from. Installing from the same place replaces it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +36,7 @@ impl Origin {
     }
 }
 
-/// A package copied into its own folder and waiting to be loaded.
+/// An extension folder waiting to be loaded.
 #[derive(Debug, Clone)]
 pub(in crate::app) struct Prepared {
     pub origin: Origin,
@@ -134,18 +135,7 @@ pub(super) fn prepare(
 }
 
 fn finalise(root: &Path, staging: &Path, origin: Origin) -> Result<Prepared, String> {
-    let manifest = std::fs::read_to_string(staging.join("manifest.json"))
-        .map_err(|_| "The package does not contain manifest.json".to_string())?;
-    // Chromium allows comments in manifests, so an unparsable one is not fatal.
-    let manifest = parse_manifest(&manifest);
-    let version: String = manifest
-        .as_ref()
-        .and_then(|m| m.get("version")?.as_str())
-        .unwrap_or("0")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
-        .take(32)
-        .collect();
+    let (version, page) = describe(staging)?;
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -156,12 +146,52 @@ fn finalise(root: &Path, staging: &Path, origin: Origin) -> Result<Prepared, Str
         origin,
         version,
         folder,
-        page: manifest.as_ref().and_then(launch_page),
+        page,
     })
+}
+
+/// Prepares a folder that is loaded from where the user keeps it.
+pub(super) fn in_place(folder: PathBuf, origin: Origin) -> Result<Prepared, String> {
+    let (version, page) = describe(&folder)?;
+    Ok(Prepared {
+        origin,
+        version,
+        folder,
+        page,
+    })
+}
+
+/// The version and launch page named by a folder's manifest.
+fn describe(folder: &Path) -> Result<(String, Option<String>), String> {
+    let manifest = std::fs::read_to_string(folder.join("manifest.json"))
+        .map_err(|_| "The package does not contain manifest.json".to_string())?;
+    // Chromium allows comments in manifests, so an unparsable one is not fatal.
+    let manifest = parse_manifest(&manifest);
+    let version = manifest
+        .as_ref()
+        .and_then(|m| m.get("version")?.as_str())
+        .unwrap_or("0")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
+        .take(32)
+        .collect();
+    Ok((version, manifest.as_ref().and_then(launch_page)))
+}
+
+/// Whether Lumen created this folder. Only such folders are ever deleted.
+fn is_managed(folder: &Path) -> bool {
+    folder
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == INSTALL_DIR)
 }
 
 /// Deletes an install folder, and its parent if that leaves it empty.
 pub(super) fn discard(folder: &Path) {
+    if !is_managed(folder) {
+        return;
+    }
     let _ = std::fs::remove_dir_all(folder);
     if let Some(parent) = folder.parent() {
         // Succeeds only when the directory is empty.
@@ -169,32 +199,13 @@ pub(super) fn discard(folder: &Path) {
     }
 }
 
-/// Copies an unpacked extension folder, skipping version control data and links.
-pub(super) fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
-    let mut pending = vec![(src.to_path_buf(), dst.to_path_buf())];
-    let (mut files, mut bytes) = (0usize, 0u64);
-    let fail = |e: std::io::Error| format!("Copying the extension failed: {e}");
-    while let Some((from, to)) = pending.pop() {
-        std::fs::create_dir_all(&to).map_err(fail)?;
-        for entry in std::fs::read_dir(&from).map_err(fail)? {
-            let entry = entry.map_err(fail)?;
-            let kind = entry.file_type().map_err(fail)?;
-            let target = to.join(entry.file_name());
-            if kind.is_dir() {
-                // Never walk into the destination, or the copy would not end.
-                if entry.file_name() != ".git" && !dst.starts_with(entry.path()) {
-                    pending.push((entry.path(), target));
-                }
-            } else if kind.is_file() {
-                files += 1;
-                bytes += std::fs::copy(entry.path(), target).map_err(fail)?;
-                if files > MAX_COPY_FILES || bytes > MAX_COPY_BYTES {
-                    return Err("The extension folder is too large".to_string());
-                }
-            }
-        }
+/// Deletes every version installed alongside `folder`.
+pub(super) fn discard_all_versions(folder: &Path) {
+    if is_managed(folder)
+        && let Some(parent) = folder.parent()
+    {
+        let _ = std::fs::remove_dir_all(parent);
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -255,15 +266,20 @@ mod tests {
     }
 
     #[test]
-    fn copies_a_folder_without_version_control_data() {
-        let root = temp_dir("copy");
-        let src = root.join("src");
-        std::fs::create_dir_all(src.join(".git")).unwrap();
-        std::fs::create_dir_all(src.join("js")).unwrap();
-        std::fs::write(src.join(".git/HEAD"), "x").unwrap();
-        std::fs::write(src.join("js/a.js"), "a").unwrap();
-        copy_dir(&src, &root.join("dst")).unwrap();
-        assert!(root.join("dst/js/a.js").is_file());
-        assert!(!root.join("dst/.git").exists());
+    fn never_deletes_a_folder_it_did_not_create() {
+        let root = temp_dir("own");
+        let users = root.join("projects").join("my-extension");
+        std::fs::create_dir_all(&users).unwrap();
+        manifest(&users, "2").unwrap();
+        let prepared = in_place(users.clone(), Origin::Folder(users.clone())).unwrap();
+        assert_eq!(prepared.folder, users);
+
+        discard(&prepared.folder);
+        discard_all_versions(&prepared.folder);
+        assert!(users.join("manifest.json").is_file());
+
+        let installed = prepare(&root, Origin::Store("abc".into()), 1, |d| manifest(d, "1")).unwrap();
+        discard_all_versions(&installed.folder);
+        assert!(!installed.folder.exists());
     }
 }

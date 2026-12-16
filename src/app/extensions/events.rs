@@ -188,8 +188,7 @@ fn op_done(
     })
 }
 
-/// Loads a prepared folder. The previous version stays registered and on disk
-/// until the new one has loaded.
+/// Loads a prepared folder. Nothing is removed before the new version has loaded.
 fn install<'a>(
     op_id: u64,
     profile_id: String,
@@ -252,14 +251,22 @@ fn record_install(
     let Some(old) = Registry::load(&dir).upsert(record)? else {
         return Ok(());
     };
-    // An extension without a fixed ID gets a new one from its new folder.
+    // With the same ID, WebView2 may still be using the old folder, so it is kept
+    // until the extension is removed. A different ID means a second registration.
     if old.id != new_id
+        && old.folder != new_folder
         && let Some(wv) = webview
     {
-        platform.remove_extension(wv, &old.id, Box::new(|_| {}));
-    }
-    if old.folder != new_folder {
-        registry::discard(&old.folder);
+        let folder = old.folder;
+        platform.remove_extension(
+            wv,
+            &old.id,
+            Box::new(move |result| {
+                if result.is_ok() {
+                    registry::discard(&folder);
+                }
+            }),
+        );
     }
     Ok(())
 }
@@ -268,7 +275,7 @@ fn forget(env: &BrowserEnv, profile_id: &str, id: &str) -> Result<(), String> {
     let dir = super::profile_dir(&env.profiles, profile_id)
         .ok_or_else(|| "The profile no longer exists".to_string())?;
     if let Some(record) = Registry::load(&dir).remove(id)? {
-        registry::discard(&record.folder);
+        registry::discard_all_versions(&record.folder);
     }
     Ok(())
 }

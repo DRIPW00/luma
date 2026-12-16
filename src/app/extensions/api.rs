@@ -206,11 +206,21 @@ fn install_folder(req: &Request<Vec<u8>>, ctx: &ApiContext) -> Result<ApiRespons
         .canonicalize()
         .map_err(|_| error_response(400, "That folder cannot be opened"))?;
     let origin = Origin::Folder(canonical);
-    let dir = profile_dir(ctx)?;
     let op_id = begin_op(ctx, &origin.key())?;
-    prepare_in_background(ctx, dir, origin, op_id, move |staging| {
-        registry::copy_dir(&source, staging)
-    });
+    let profile_id = ctx.profile_id.to_string();
+    let event = match registry::in_place(source, origin) {
+        Ok(prepared) => ExtensionEvent::Install {
+            op_id,
+            profile_id,
+            prepared,
+        },
+        Err(err) => ExtensionEvent::OpDone {
+            op_id,
+            profile_id,
+            result: Err(err),
+        },
+    };
+    send(ctx.proxy, event);
     Ok(started(op_id))
 }
 
