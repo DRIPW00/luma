@@ -3,7 +3,7 @@
 
 use super::crx::{crx3_public_key, unpack_crx_zip_to_dir};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::Duration;
 use url::Url;
 
@@ -44,6 +44,7 @@ pub(super) fn extract_edge_extension_id(raw: &str) -> Option<(String, Store)> {
         .map(|id| (id.to_ascii_lowercase(), store))
 }
 
+/// Launch URL of an extension installed into the old shared `extensions/<id>` folder.
 pub(super) fn extension_launch_url(ext_id: &str) -> Option<String> {
     if !is_crx_id_segment(ext_id) {
         return None;
@@ -57,13 +58,13 @@ pub(super) fn extension_launch_url(ext_id: &str) -> Option<String> {
     Some(format!("chrome-extension://{}/{page}", ext_id.to_ascii_lowercase()))
 }
 
-fn parse_manifest(raw: &str) -> Option<serde_json::Value> {
+pub(super) fn parse_manifest(raw: &str) -> Option<serde_json::Value> {
     // Chromium accepts a UTF-8 byte order mark; serde_json does not.
     serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
 }
 
 /// The options page, or failing that the toolbar popup, named by a manifest.
-fn launch_page(manifest: &serde_json::Value) -> Option<String> {
+pub(super) fn launch_page(manifest: &serde_json::Value) -> Option<String> {
     [
         "/options_ui/page",
         "/options_page",
@@ -81,7 +82,7 @@ fn launch_page(manifest: &serde_json::Value) -> Option<String> {
 
 /// Writes the store's public key into the manifest so that the unpacked
 /// extension keeps its store ID instead of getting one based on its folder.
-fn add_manifest_key(dir: &std::path::Path, public_key: &[u8]) -> Result<(), String> {
+fn add_manifest_key(dir: &Path, public_key: &[u8]) -> Result<(), String> {
     let path = dir.join("manifest.json");
     let raw = std::fs::read_to_string(&path).map_err(|e| format!("Reading manifest failed: {e}"))?;
     let Some(mut manifest) = parse_manifest(&raw) else {
@@ -143,7 +144,11 @@ fn read_package(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub(super) fn download_and_unpack_edge_crx(ext_id: &str, store: Store) -> Result<PathBuf, String> {
+pub(super) fn download_and_unpack_edge_crx(
+    ext_id: &str,
+    store: Store,
+    dest: &Path,
+) -> Result<(), String> {
     let edge_url = format!(
         "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&prod=edgecrx&prodchannel=&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
     );
@@ -170,19 +175,14 @@ pub(super) fn download_and_unpack_edge_crx(ext_id: &str, store: Store) -> Result
     }
     let bytes = bytes.ok_or_else(|| errors.join("; "))?;
 
-    let dest = crate::app::app_data_root().join("extensions").join(ext_id);
-    if dest.exists() {
-        let _ = std::fs::remove_dir_all(&dest);
-    }
-    std::fs::create_dir_all(&dest).map_err(|e| format!("Extensions dir error: {e}"))?;
-    unpack_crx_zip_to_dir(&bytes, &dest)?;
+    unpack_crx_zip_to_dir(&bytes, dest)?;
     if !dest.join("manifest.json").is_file() {
         return Err("Downloaded package did not contain manifest.json".to_string());
     }
     if let Some(key) = crx3_public_key(&bytes, ext_id) {
-        add_manifest_key(&dest, key)?;
+        add_manifest_key(dest, key)?;
     }
-    Ok(dest)
+    Ok(())
 }
 
 #[cfg(test)]

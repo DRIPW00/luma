@@ -3641,6 +3641,7 @@ fn create_page_webview(
     let proto_is_private = env.is_effective_private();
     let proto_profiles = Arc::clone(&env.profiles);
     let proto_exts = Arc::clone(&env.extensions_cache);
+    let proto_pid = env.active_profile_id.clone();
     let proto_proxy = env.proxy.clone();
     let pid_load = env.active_profile_id.clone();
     let pid_url = env.active_profile_id.clone();
@@ -3678,6 +3679,7 @@ fn create_page_webview(
                 &proto_profiles,
                 &proto_exts,
                 &proto_proxy,
+                &proto_pid,
             )
         })
         .with_url(initial_url)
@@ -3899,6 +3901,7 @@ fn has_valid_api_token(req: &Request<Vec<u8>>, allow_query_token: bool) -> bool 
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_internal_page(
     req: Request<Vec<u8>>,
     storage: &StorageService,
@@ -3907,6 +3910,7 @@ fn serve_internal_page(
     profiles: &Arc<Mutex<ProfileManager>>,
     extensions_cache: &Arc<Mutex<ExtensionCacheState>>,
     proxy: &EventLoopProxy<AppEvent>,
+    profile_id: &str,
 ) -> Response<Cow<'static, [u8]>> {
     if !req
         .uri()
@@ -4098,9 +4102,13 @@ fn serve_internal_page(
         return json_response(200, bytes);
     }
 
-    if let Some(resp) =
-        extensions::api::handle(&req, path, &method, extensions_cache, proxy)
-    {
+    let extensions_api = extensions::api::ApiContext {
+        cache: extensions_cache,
+        profiles,
+        proxy,
+        profile_id,
+    };
+    if let Some(resp) = extensions::api::handle(&req, path, &method, &extensions_api) {
         return resp;
     }
 
