@@ -3724,6 +3724,8 @@ fn create_page_webview(
     }
 
     let pid_newtab = env.active_profile_id.clone();
+    let pid_store = env.active_profile_id.clone();
+    let store_proxy = env.proxy.clone();
     let pid_dl = env.active_profile_id.clone();
     let pid_perm = env.active_profile_id.clone();
     let callbacks = PageLifecycleCallbacks {
@@ -3784,6 +3786,14 @@ fn create_page_webview(
                 profile_id: pid_dl.clone(),
                 ev,
             });
+        }),
+        on_store_install: Box::new(move |url| {
+            let _ = store_proxy.send_event(AppEvent::Extension(
+                extensions::ExtensionEvent::StorePageInstall {
+                    profile_id: pid_store.clone(),
+                    url,
+                },
+            ));
         }),
         on_permission_request: Box::new(move |req| {
             let _ = perm_proxy.send_event(AppEvent::PermissionRequest {
@@ -4107,6 +4117,7 @@ fn serve_internal_page(
         profiles,
         proxy,
         profile_id,
+        is_private,
     };
     if let Some(resp) = extensions::api::handle(&req, path, &method, &extensions_api) {
         return resp;

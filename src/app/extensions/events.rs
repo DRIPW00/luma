@@ -1,5 +1,6 @@
 //! App event-loop handling for extension operations.
 
+use super::api::{self, ApiContext};
 use super::registry::{self, Prepared, Record, Registry};
 use super::{ExtensionEvent, ProfileExtensions};
 use crate::app::{AppEvent, BrowserEnv};
@@ -32,6 +33,28 @@ pub(in crate::app) fn handle(
                 Some(wv) => platform.list_extensions(wv, done),
                 None => done(Err(NO_PAGE.to_string())),
             }
+        }
+        ExtensionEvent::StorePageInstall { profile_id, url } => {
+            let is_private = env.is_private
+                || env
+                    .profiles
+                    .lock()
+                    .ok()
+                    .and_then(|p| p.get(&profile_id).map(|p| p.is_incognito))
+                    .unwrap_or(false);
+            let ctx = ApiContext {
+                cache: &env.extensions_cache,
+                profiles: &env.profiles,
+                proxy: &env.proxy,
+                profile_id: &profile_id,
+                is_private,
+            };
+            // The extensions page shows progress, or why installing is not possible.
+            let _ = api::start_store_install(&ctx, &url);
+            let _ = env.proxy.send_event(AppEvent::OpenInNewTab {
+                profile_id,
+                url: INTERNAL_EXTENSIONS_URL.to_string(),
+            });
         }
         ExtensionEvent::Install {
             op_id,

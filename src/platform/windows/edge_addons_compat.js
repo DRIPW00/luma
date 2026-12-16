@@ -75,7 +75,8 @@
         getStoreLogin: function(cb){ if (cb) cb(''); },
         getIsLauncherEnabled: function(cb){ if (cb) cb(false); },
         isInIncognitoMode: function(cb){ if (cb) cb(false); },
-        beginInstallWithManifest3: function(details, cb){ if (cb) cb('success'); },
+        // Lumen installs packages itself, so never let the store report an install.
+        beginInstallWithManifest3: function(details, cb){ if (cb) cb('user_cancelled'); },
         completeInstall: function(id, cb){ if (cb) cb(); },
         getExtensionStatus: function(id, manifest, cb){ if (cb) cb('installable'); }
       };
@@ -92,7 +93,8 @@
     };
     var triggerLumenInstall = function(extId) {
       if (!extId) return;
-      location.href = 'lumen://localhost/extensions?install=' + encodeURIComponent(location.href);
+      // The app checks that this comes from a store page, then shows progress in a new tab.
+      window.chrome.webview.postMessage('lumen-install:' + location.href);
     };
 
     var enhanceStoreUi = function() {
@@ -147,7 +149,6 @@
         triggerLumenInstall(extId);
       }
     };
-    document.addEventListener('pointerdown', handleStoreTrigger, true);
     document.addEventListener('click', handleStoreTrigger, true);
 
     var obsTimer = 0;

@@ -28,6 +28,7 @@ pub(in crate::app) struct ApiContext<'a> {
     pub profiles: &'a Arc<Mutex<ProfileManager>>,
     pub proxy: &'a EventLoopProxy<AppEvent>,
     pub profile_id: &'a str,
+    pub is_private: bool,
 }
 
 /// Returns `Some(response)` when `path` is an extensions endpoint, `None` otherwise.
@@ -37,8 +38,10 @@ pub(in crate::app) fn handle(
     method: &Method,
     ctx: &ApiContext,
 ) -> Option<ApiResponse> {
-    if path.starts_with("/api/extensions") && !cfg!(target_os = "windows") {
-        return Some(error_response(501, "Extensions are only supported on Windows"));
+    if path.starts_with("/api/extensions")
+        && let Some(reason) = unavailable(ctx)
+    {
+        return Some(error_response(501, reason));
     }
     let response = match (method, path) {
         (&Method::GET, "/api/extensions") => list(req, ctx),
@@ -49,6 +52,17 @@ pub(in crate::app) fn handle(
         _ => return None,
     };
     Some(response.unwrap_or_else(|error| error))
+}
+
+/// Why extensions cannot be used here, if they cannot.
+fn unavailable(ctx: &ApiContext) -> Option<&'static str> {
+    if !cfg!(target_os = "windows") {
+        Some("Extensions are only supported on Windows")
+    } else if ctx.is_private {
+        Some("Extensions are turned off in private profiles")
+    } else {
+        None
+    }
 }
 
 fn send(proxy: &EventLoopProxy<AppEvent>, event: ExtensionEvent) {
@@ -209,7 +223,15 @@ fn install_from_store(
         target: String,
     }
     let parsed: InstallEdgeReq = read_body(req)?;
-    let Some((ext_id, store)) = extract_edge_extension_id(&parsed.target) else {
+    start_store_install(ctx, &parsed.target).map(started)
+}
+
+/// Starts downloading and installing from a store URL or ID, returning the operation ID.
+pub(super) fn start_store_install(ctx: &ApiContext, target: &str) -> Result<u64, ApiResponse> {
+    if let Some(reason) = unavailable(ctx) {
+        return Err(error_response(501, reason));
+    }
+    let Some((ext_id, store)) = extract_edge_extension_id(target) else {
         return Err(error_response(
             400,
             "Enter a valid Edge Add-ons / Chrome Web Store URL or 32-character extension ID",
@@ -221,7 +243,7 @@ fn install_from_store(
     prepare_in_background(ctx, dir, origin, op_id, move |staging| {
         download_and_unpack_edge_crx(&ext_id, store, staging)
     });
-    Ok(started(op_id))
+    Ok(op_id)
 }
 
 fn toggle(req: &Request<Vec<u8>>, ctx: &ApiContext) -> Result<ApiResponse, ApiResponse> {

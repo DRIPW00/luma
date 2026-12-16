@@ -87,6 +87,9 @@ pub struct PageLifecycleCallbacks {
     pub on_process_failed: Box<dyn Fn(String) + Send + Sync>,
     pub on_download_event: Box<dyn Fn(PlatformDownloadEvent) + Send + Sync>,
     pub on_permission_request: Box<dyn Fn(PermissionPromptRequest) + Send + Sync>,
+    /// A store page asked to install the extension at the given URL.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub on_store_install: Box<dyn Fn(String) + Send + Sync>,
 }
 
 /// Platform abstraction for window backdrop, theme, accessibility, and native web engine hooks.

@@ -235,6 +235,14 @@
         });
       }
 
+      // Installs started from a store page are followed here too.
+      function adoptRunningOps(ops) {
+        ops.filter((op) => op.state === "pending" && !pending.has(op.id)).forEach((op) => {
+          pending.set(op.id, { label: "Installing extension", key: "op:" + op.id });
+          showStatus("Installing extension…", false);
+        });
+      }
+
       function settleOps(ops) {
         for (const [opId, op] of pending) {
           const status = ops.find((entry) => entry.id === opId);
@@ -277,6 +285,7 @@
           } else if (showingListError) {
             showStatus("", false);
           }
+          adoptRunningOps(data.ops || []);
           settleOps(data.ops || []);
           renderList(data.items || []);
         } catch (_) {
@@ -336,12 +345,6 @@
 
       window.__lumenRefreshExtensions = () => loadExtensions(false);
       loadExtensions(true);
-
-      const pendingTarget = new URLSearchParams(location.search).get("install");
-      if (pendingTarget && (/^[a-p]{32}$/i.test(pendingTarget) || /^https:\/\/(microsoftedge\.microsoft\.com|chromewebstore\.google\.com|chrome\.google\.com\/webstore)\//i.test(pendingTarget))) {
-        history.replaceState(null, "", "/extensions");
-        installFromEdge(pendingTarget);
-      }
     })();
   </script>
 </body>

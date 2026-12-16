@@ -9,13 +9,13 @@ use super::super::ExtensionInfo;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2_13, ICoreWebView2BrowserExtension, ICoreWebView2BrowserExtensionList,
+    ICoreWebView2, ICoreWebView2_13, ICoreWebView2BrowserExtension, ICoreWebView2BrowserExtensionList,
     ICoreWebView2Profile7,
 };
 use webview2_com::{
     BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
     ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
-    take_pwstr,
+    WebMessageReceivedEventHandler, take_pwstr,
 };
 use windows_core::{BOOL, HSTRING, Interface, PWSTR};
 use wry::{WebView, WebViewExtWindows};
@@ -24,6 +24,47 @@ use wry::{WebView, WebViewExtWindows};
 pub(super) const EDGE_ADDONS_COMPAT_JS: &str = include_str!("edge_addons_compat.js");
 
 const API_UNAVAILABLE: &str = "WebView2 profile extensions API unavailable";
+
+const STORE_MESSAGE_PREFIX: &str = "lumen-install:";
+
+/// Forwards install requests that the store helper script posts from a store page.
+/// Messages from any other origin are ignored.
+pub(super) fn listen_for_store_installs(
+    core: &ICoreWebView2,
+    on_install: Box<dyn Fn(String) + Send + Sync>,
+) -> Result<(), String> {
+    let handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut source = PWSTR::null();
+        unsafe { args.Source(&mut source) }?;
+        if !is_store_page(&take_pwstr(source)) {
+            return Ok(());
+        }
+        let mut message = PWSTR::null();
+        // Fails for non-string messages, which are not ours.
+        if unsafe { args.TryGetWebMessageAsString(&mut message) }.is_ok()
+            && let Some(url) = take_pwstr(message).strip_prefix(STORE_MESSAGE_PREFIX)
+        {
+            on_install(url.to_string());
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe { core.add_WebMessageReceived(&handler, &mut token) }
+        .map_err(|e| format!("add_WebMessageReceived: {e}"))
+}
+
+fn is_store_page(source: &str) -> bool {
+    url::Url::parse(source).is_ok_and(|url| {
+        url.scheme() == "https"
+            && matches!(
+                url.host_str(),
+                Some("microsoftedge.microsoft.com" | "chromewebstore.google.com")
+            )
+    })
+}
 
 type Callback<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
 /// A callback shared between a completion handler and its caller's error path.
@@ -215,5 +256,19 @@ fn apply_action(ext: &ICoreWebView2BrowserExtension, action: &ExtensionAction, c
                 finish(cb, Err(format!("Remove failed: {e}")));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_https_store_pages_may_request_installs() {
+        assert!(is_store_page("https://chromewebstore.google.com/detail/x/y"));
+        assert!(is_store_page("https://microsoftedge.microsoft.com/addons"));
+        assert!(!is_store_page("http://chromewebstore.google.com/"));
+        assert!(!is_store_page("https://chromewebstore.google.com.evil.example/"));
+        assert!(!is_store_page("https://evil.example/?https://chromewebstore.google.com"));
     }
 }

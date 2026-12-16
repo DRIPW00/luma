@@ -542,6 +542,7 @@ impl PlatformBackend for WindowsBackend {
                 let _ = core.AddScriptToExecuteOnDocumentCreated(&compat_h, None);
             }
         }
+        extensions::listen_for_store_installs(&core, callbacks.on_store_install)?;
 
         // 1. Audio state observer
         if let Ok(wv8) = core.cast::<ICoreWebView2_8>() {

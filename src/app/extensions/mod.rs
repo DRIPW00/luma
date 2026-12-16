@@ -115,6 +115,8 @@ fn profile_dir(profiles: &Mutex<ProfileManager>, profile_id: &str) -> Option<Pat
 pub(super) enum ExtensionEvent {
     /// Re-read a profile's extension list.
     Sync { profile_id: String },
+    /// The "Install in Lumen" button was used on a store page.
+    StorePageInstall { profile_id: String, url: String },
     /// Load a prepared extension folder.
     Install {
         op_id: u64,
