@@ -215,7 +215,7 @@
           actions.className = "ext-actions";
           const busy = isBusy(ext.id);
 
-          if (ext.launchUrl) {
+          if (ext.launchUrl && ext.enabled) {
             actions.appendChild(actionButton("Open", "btn", busy, () => {
               window.open(ext.launchUrl, "_blank", "noopener");
             }));

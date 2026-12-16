@@ -19,6 +19,7 @@ use wry::{Rect, WebContext, WebView};
 const WIDTH: f64 = 400.0;
 const HEIGHT: f64 = 560.0;
 const MARGIN: f64 = 8.0;
+const MENU_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// An extension that has a toolbar popup.
 #[derive(Debug, PartialEq, Eq)]
@@ -104,6 +105,21 @@ fn redirect_script(page_url: &str) -> String {
 pub(in crate::app) struct ExtensionPopup(Option<WebView>);
 
 impl ExtensionPopup {
+    /// Focuses a newly opened popup and closes it once focus moves elsewhere.
+    pub(in crate::app) fn arm(&self, env: &BrowserEnv, platform: &dyn PlatformBackend) {
+        let Some(webview) = self.0.as_ref() else {
+            return;
+        };
+        let _ = webview.focus();
+        let proxy = env.proxy.clone();
+        platform.watch_popup(
+            webview,
+            Box::new(move || {
+                let _ = proxy.send_event(AppEvent::Extension(super::ExtensionEvent::ClosePopup));
+            }),
+        );
+    }
+
     pub(in crate::app) fn close(&mut self) {
         self.0 = None;
     }
@@ -200,6 +216,7 @@ fn open(
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut builder = wry::WebViewBuilder::new_with_web_context(web_context)
         .with_bounds(popup_bounds(window))
+        .with_focused(false)
         .with_initialization_script(redirect_script(&page_url))
         .with_url(&url)
         .with_navigation_handler(move |target| target.starts_with(&origin))
@@ -226,15 +243,14 @@ fn open(
     let _ = theme;
 
     let webview = builder.build_as_child(window)?;
-    let proxy = env.proxy.clone();
-    platform.watch_popup(
-        &webview,
-        Box::new(move || {
-            let _ = proxy.send_event(AppEvent::Extension(super::ExtensionEvent::ClosePopup));
-        }),
-    );
     platform.bring_to_front(&webview);
-    let _ = webview.focus();
+    // The closing menu still has to hand focus back. Watching for focus loss
+    // before that would close the popup as soon as it opened.
+    crate::app::send_after(
+        &env.proxy,
+        MENU_SETTLE,
+        AppEvent::Extension(super::ExtensionEvent::ArmPopup),
+    );
     Ok(webview)
 }
 

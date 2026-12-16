@@ -124,6 +124,8 @@ pub(super) enum ExtensionEvent {
         profile_id: String,
         result: Result<Vec<ExtensionInfo>, String>,
     },
+    /// The menu has closed, so the popup can take focus.
+    ArmPopup,
     /// The toolbar popup lost focus or asked to close.
     ClosePopup,
     /// The "Install in Lumen" button was used on a store page.

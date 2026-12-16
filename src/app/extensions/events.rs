@@ -46,7 +46,9 @@ pub(in crate::app) fn handle(
             }
         }
         // These need the window, so the app loop handles them itself.
-        ExtensionEvent::MenuReady { .. } | ExtensionEvent::ClosePopup => {}
+        ExtensionEvent::MenuReady { .. }
+        | ExtensionEvent::ArmPopup
+        | ExtensionEvent::ClosePopup => {}
         ExtensionEvent::StorePageInstall { profile_id, url } => {
             let is_private = env.is_private
                 || env

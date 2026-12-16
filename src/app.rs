@@ -1509,6 +1509,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             platform.as_ref(),
                         );
                     }
+                    extensions::ExtensionEvent::ArmPopup => {
+                        extension_popup.arm(&env, platform.as_ref())
+                    }
                     extensions::ExtensionEvent::ClosePopup => extension_popup.close(),
                     other => extensions::events::handle(other, &tabs, &env, platform.as_ref()),
                 },
