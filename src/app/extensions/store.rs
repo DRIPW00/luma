@@ -8,6 +8,22 @@ use std::time::Duration;
 use url::Url;
 
 const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Used when the installed WebView2 version cannot be read.
+const FALLBACK_VERSION: &str = "131.0.0.0";
+
+/// The version the stores should pick a package for.
+fn browser_version(runtime: Option<String>) -> String {
+    runtime
+        .and_then(|v| v.split_whitespace().next().map(str::to_string))
+        .filter(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+        .unwrap_or_else(|| FALLBACK_VERSION.to_string())
+}
+
+fn user_agent(version: &str) -> String {
+    format!(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version} Safari/537.36 Edg/{version}"
+    )
+}
 
 fn is_crx_id_segment(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| matches!(b, b'a'..=b'p' | b'A'..=b'P'))
@@ -116,10 +132,10 @@ fn build_store_agent() -> ureq::Agent {
         .into()
 }
 
-fn fetch_crx_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+fn fetch_crx_bytes(agent: &ureq::Agent, url: &str, version: &str) -> Result<Vec<u8>, String> {
     let mut resp = agent
         .get(url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
+        .header("User-Agent", user_agent(version))
         .call()
         .map_err(|e| format!("Store download failed: {e}"))?;
     read_package(resp.body_mut().as_reader(), MAX_PACKAGE_BYTES)
@@ -149,11 +165,12 @@ pub(super) fn download_and_unpack_edge_crx(
     store: Store,
     dest: &Path,
 ) -> Result<(), String> {
+    let version = browser_version(wry::webview_version().ok());
     let edge_url = format!(
         "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&prod=edgecrx&prodchannel=&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
     );
     let cws_url = format!(
-        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.0.0&acceptformat=crx2,crx3&x=id%3D{ext_id}%26uc"
+        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion={version}&acceptformat=crx2,crx3&x=id%3D{ext_id}%26uc"
     );
     let agent = build_store_agent();
     let edge = ("Edge Add-ons", edge_url);
@@ -165,7 +182,7 @@ pub(super) fn download_and_unpack_edge_crx(
     let mut bytes = None;
     let mut errors = Vec::new();
     for (name, url) in sources {
-        match fetch_crx_bytes(&agent, &url) {
+        match fetch_crx_bytes(&agent, &url, &version) {
             Ok(b) => {
                 bytes = Some(b);
                 break;
@@ -239,6 +256,14 @@ mod tests {
             Some("options..html".to_string())
         );
         assert_eq!(page(r#"{"options_page":"a/../../b.html"}"#), None);
+    }
+
+    #[test]
+    fn asks_the_stores_for_the_installed_runtime_version() {
+        assert_eq!(browser_version(Some("140.0.3485.66".into())), "140.0.3485.66");
+        assert_eq!(browser_version(Some("141.0.1.0 canary".into())), "141.0.1.0");
+        assert_eq!(browser_version(Some("1&x=y".into())), FALLBACK_VERSION);
+        assert_eq!(browser_version(None), FALLBACK_VERSION);
     }
 
     #[test]

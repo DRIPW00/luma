@@ -169,6 +169,11 @@
         showingListError = false;
       }
 
+      function showUnsupported(message) {
+        document.querySelectorAll(".card").forEach((card) => { card.hidden = true; });
+        document.querySelector(".subtitle").textContent = message;
+      }
+
       function isBusy(key) {
         return Array.from(pending.values()).some((op) => op.key === key);
       }
@@ -256,6 +261,11 @@
       async function loadExtensions(sync) {
         try {
           const res = await fetch(sync ? "/api/extensions?sync=1" : "/api/extensions");
+          if (res.status === 501) {
+            const data = await res.json();
+            showUnsupported(data.error);
+            return;
+          }
           if (!res.ok) {
             showStatus("Could not read the extension list (" + res.status + ")", true);
             return;

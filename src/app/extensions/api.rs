@@ -37,6 +37,9 @@ pub(in crate::app) fn handle(
     method: &Method,
     ctx: &ApiContext,
 ) -> Option<ApiResponse> {
+    if path.starts_with("/api/extensions") && !cfg!(target_os = "windows") {
+        return Some(error_response(501, "Extensions are only supported on Windows"));
+    }
     let response = match (method, path) {
         (&Method::GET, "/api/extensions") => list(req, ctx),
         (&Method::POST, "/api/extensions/install") => install_folder(req, ctx),
