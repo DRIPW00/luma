@@ -17,53 +17,38 @@ pub(in crate::app) fn handle(
 ) {
     match event {
         ExtensionEvent::Sync => {
-            if let Some(wv) = tabs.active_tab().webview.as_ref() {
-                let p = env.proxy.clone();
-                platform.list_extensions(
-                    wv,
-                    Box::new(move |res| {
-                        let _ = p.send_event(AppEvent::Extension(ExtensionEvent::Updated(res)));
-                    }),
-                );
+            let p = env.proxy.clone();
+            let done = Box::new(move |res| {
+                let _ = p.send_event(AppEvent::Extension(ExtensionEvent::Updated(res)));
+            });
+            match tabs.active_tab().webview.as_ref() {
+                Some(wv) => platform.list_extensions(wv, done),
+                None => done(Err(NO_ACTIVE_PAGE.to_string())),
             }
         }
         ExtensionEvent::Install { path } => {
-            if let Some(wv) = tabs.active_tab().webview.as_ref() {
-                let p = env.proxy.clone();
-                platform.install_extension(
+            let done = op_done(env);
+            match tabs.active_tab().webview.as_ref() {
+                Some(wv) => platform.install_extension(
                     wv,
                     &path,
-                    Box::new(move |res| {
-                        let _ = p.send_event(AppEvent::Extension(ExtensionEvent::OpDone(
-                            res.map(|_| ()),
-                        )));
-                    }),
-                );
+                    Box::new(move |res| done(res.map(|_| ()))),
+                ),
+                None => done(Err(NO_ACTIVE_PAGE.to_string())),
             }
         }
         ExtensionEvent::Toggle { id, enabled } => {
-            if let Some(wv) = tabs.active_tab().webview.as_ref() {
-                let p = env.proxy.clone();
-                platform.set_extension_enabled(
-                    wv,
-                    &id,
-                    enabled,
-                    Box::new(move |res| {
-                        let _ = p.send_event(AppEvent::Extension(ExtensionEvent::OpDone(res)));
-                    }),
-                );
+            let done = op_done(env);
+            match tabs.active_tab().webview.as_ref() {
+                Some(wv) => platform.set_extension_enabled(wv, &id, enabled, done),
+                None => done(Err(NO_ACTIVE_PAGE.to_string())),
             }
         }
         ExtensionEvent::Remove { id } => {
-            if let Some(wv) = tabs.active_tab().webview.as_ref() {
-                let p = env.proxy.clone();
-                platform.remove_extension(
-                    wv,
-                    &id,
-                    Box::new(move |res| {
-                        let _ = p.send_event(AppEvent::Extension(ExtensionEvent::OpDone(res)));
-                    }),
-                );
+            let done = op_done(env);
+            match tabs.active_tab().webview.as_ref() {
+                Some(wv) => platform.remove_extension(wv, &id, done),
+                None => done(Err(NO_ACTIVE_PAGE.to_string())),
             }
         }
         ExtensionEvent::OpDone(res) => {
@@ -94,6 +79,16 @@ pub(in crate::app) fn handle(
             refresh_extensions_tabs(tabs);
         }
     }
+}
+
+const NO_ACTIVE_PAGE: &str = "No active page to apply the extension change to. Try again.";
+
+/// Builds the callback that posts an install / toggle / remove result back to the app loop.
+fn op_done(env: &BrowserEnv) -> Box<dyn FnOnce(Result<(), String>) + Send> {
+    let p = env.proxy.clone();
+    Box::new(move |res| {
+        let _ = p.send_event(AppEvent::Extension(ExtensionEvent::OpDone(res)));
+    })
 }
 
 /// Asks every open `lumen://extensions` tab to re-fetch the extension list.

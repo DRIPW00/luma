@@ -4,6 +4,7 @@
 use super::crx::unpack_crx_zip_to_dir;
 use std::io::Read;
 use std::path::PathBuf;
+use std::time::Duration;
 use url::Url;
 
 fn is_crx_id_segment(s: &str) -> bool {
@@ -59,6 +60,22 @@ pub(super) fn extension_launch_url(ext_id: &str) -> Option<String> {
     Some(format!("chrome-extension://{}/{rel}", ext_id.to_ascii_lowercase()))
 }
 
+/// HTTP client for package downloads. Extension packages can be tens of megabytes,
+/// so each stage has its own generous limit instead of one short overall timeout.
+fn build_store_agent() -> ureq::Agent {
+    let tls_config = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls_config)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_recv_body(Some(Duration::from_secs(300)))
+        .build()
+        .into()
+}
+
 fn fetch_crx_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     let mut resp = agent
         .get(url)
@@ -84,7 +101,7 @@ pub(super) fn download_and_unpack_edge_crx(ext_id: &str, prefer_cws: bool) -> Re
     let cws_url = format!(
         "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.0.0&acceptformat=crx2,crx3&x=id%3D{ext_id}%26uc"
     );
-    let agent = crate::app::build_suggestions_agent();
+    let agent = build_store_agent();
     let urls = if prefer_cws {
         [cws_url, edge_url]
     } else {
