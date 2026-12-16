@@ -4,7 +4,7 @@ use crate::downloads::{
     is_executable_or_script, media_kind_and_mime, reveal_in_folder,
 };
 use crate::platform::{
-    BrowserShortcut, ExtensionInfo, PageLifecycleCallbacks, PermissionPromptRequest, PlatformBackend,
+    BrowserShortcut, PageLifecycleCallbacks, PermissionPromptRequest, PlatformBackend,
     PlatformDownloadEvent, SystemAccessibility, current_backend, file_icon_data_url,
     open_path_in_os,
 };
@@ -23,6 +23,7 @@ use crate::url_util::{
     resolve_omnibox_input,
 };
 use crate::youtube;
+use extensions::ExtensionCacheState;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -46,6 +47,8 @@ use wry::Theme as WryTheme;
 use tao::platform::windows::WindowBuilderExtWindows;
 #[cfg(target_os = "windows")]
 use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
+
+mod extensions;
 
 const TOOLBAR_HTML: &str = include_str!("assets/toolbar.html");
 const SIDEBAR_HTML: &str = include_str!("assets/sidebar.html");
@@ -188,12 +191,7 @@ enum AppEvent {
     SettingsUpdated(BrowserSettings),
     DownloadsChanged,
     BookmarksChanged,
-    ExtensionsSync,
-    ExtensionsInstall { path: String },
-    ExtensionsToggle { id: String, enabled: bool },
-    ExtensionsRemove { id: String },
-    ExtensionsUpdated(Result<Vec<ExtensionInfo>, String>),
-    ExtensionsOpDone(Result<(), String>),
+    Extension(extensions::ExtensionEvent),
     ClearBrowsingData,
     SwitchProfile {
         id: String,
@@ -417,12 +415,6 @@ struct ProfileRuntime {
     settings: BrowserSettings,
     block_popups: Arc<AtomicBool>,
     tabs: TabManager,
-}
-
-#[derive(Default)]
-struct ExtensionCacheState {
-    items: Vec<ExtensionInfo>,
-    last_error: Option<String>,
 }
 
 struct BrowserEnv {
@@ -1433,78 +1425,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     refresh_bookmarks_tabs(&tabs);
                 }
-                AppEvent::ExtensionsSync => {
-                    if let Some(wv) = tabs.active_tab().webview.as_ref() {
-                        let p = env.proxy.clone();
-                        platform.list_extensions(
-                            wv,
-                            Box::new(move |res| {
-                                let _ = p.send_event(AppEvent::ExtensionsUpdated(res));
-                            }),
-                        );
-                    }
-                }
-                AppEvent::ExtensionsInstall { path } => {
-                    if let Some(wv) = tabs.active_tab().webview.as_ref() {
-                        let p = env.proxy.clone();
-                        platform.install_extension(
-                            wv,
-                            &path,
-                            Box::new(move |res| {
-                                let _ = p.send_event(AppEvent::ExtensionsOpDone(res.map(|_| ())));
-                            }),
-                        );
-                    }
-                }
-                AppEvent::ExtensionsToggle { id, enabled } => {
-                    if let Some(wv) = tabs.active_tab().webview.as_ref() {
-                        let p = env.proxy.clone();
-                        platform.set_extension_enabled(
-                            wv,
-                            &id,
-                            enabled,
-                            Box::new(move |res| {
-                                let _ = p.send_event(AppEvent::ExtensionsOpDone(res));
-                            }),
-                        );
-                    }
-                }
-                AppEvent::ExtensionsRemove { id } => {
-                    if let Some(wv) = tabs.active_tab().webview.as_ref() {
-                        let p = env.proxy.clone();
-                        platform.remove_extension(
-                            wv,
-                            &id,
-                            Box::new(move |res| {
-                                let _ = p.send_event(AppEvent::ExtensionsOpDone(res));
-                            }),
-                        );
-                    }
-                }
-                AppEvent::ExtensionsOpDone(res) => {
-                    if let Err(err) = res {
-                        if let Ok(mut g) = env.extensions_cache.lock() {
-                            g.last_error = Some(err);
-                        }
-                        refresh_extensions_tabs(&tabs);
-                    } else {
-                        if let Ok(mut g) = env.extensions_cache.lock() {
-                            g.last_error = None;
-                        }
-                        let _ = env.proxy.send_event(AppEvent::ExtensionsSync);
-                    }
-                }
-                AppEvent::ExtensionsUpdated(res) => {
-                    if let Ok(mut g) = env.extensions_cache.lock() {
-                        match res {
-                            Ok(items) => {
-                                g.items = items;
-                                g.last_error = None;
-                            }
-                            Err(err) => g.last_error = Some(err),
-                        }
-                    }
-                    refresh_extensions_tabs(&tabs);
+                AppEvent::Extension(event) => {
+                    extensions::events::handle(event, &tabs, &env, platform.as_ref());
                 }
                 AppEvent::PermissionRequest {
                     profile_id,
@@ -4176,122 +4098,10 @@ fn serve_internal_page(
         return json_response(200, bytes);
     }
 
-    if path == "/api/extensions" && method == Method::GET {
-        if req
-            .uri()
-            .query()
-            .is_some_and(|qs| qs.contains("sync=1"))
-        {
-            let _ = proxy.send_event(AppEvent::ExtensionsSync);
-        }
-        let (items, error) = extensions_cache
-            .lock()
-            .map(|g| (g.items.clone(), g.last_error.clone()))
-            .unwrap_or_default();
-        let enriched: Vec<serde_json::Value> = items
-            .into_iter()
-            .map(|ext| {
-                let launch_url = extension_launch_url(&ext.id);
-                serde_json::json!({
-                    "id": ext.id,
-                    "name": ext.name,
-                    "enabled": ext.enabled,
-                    "launchUrl": launch_url,
-                })
-            })
-            .collect();
-        let bytes = serde_json::json!({ "items": enriched, "error": error })
-            .to_string()
-            .into_bytes();
-        return json_response(200, bytes);
-    }
-
-    if path == "/api/extensions/install" && method == Method::POST {
-        #[derive(Deserialize)]
-        struct InstallReq {
-            path: String,
-        }
-        if req.body().len() > 4096 {
-            return json_response(413, br#"{"ok":false,"error":"payload too large"}"#.to_vec());
-        }
-        let Ok(parsed) = serde_json::from_slice::<InstallReq>(req.body()) else {
-            return json_response(400, br#"{"ok":false,"error":"invalid json"}"#.to_vec());
-        };
-        let p = parsed.path.trim().trim_matches('"').to_string();
-        if p.is_empty() || p.len() > 1024 {
-            return json_response(400, br#"{"ok":false,"error":"invalid path"}"#.to_vec());
-        }
-        let _ = proxy.send_event(AppEvent::ExtensionsInstall { path: p });
-        return json_response(200, br#"{"ok":true}"#.to_vec());
-    }
-
-    if path == "/api/extensions/install-edge" && method == Method::POST {
-        #[derive(Deserialize)]
-        struct InstallEdgeReq {
-            target: String,
-        }
-        if req.body().len() > 4096 {
-            return json_response(413, br#"{"ok":false,"error":"payload too large"}"#.to_vec());
-        }
-        let Ok(parsed) = serde_json::from_slice::<InstallEdgeReq>(req.body()) else {
-            return json_response(400, br#"{"ok":false,"error":"invalid json"}"#.to_vec());
-        };
-        let Some(ext_id) = extract_edge_extension_id(&parsed.target) else {
-            return json_response(
-                400,
-                br#"{"ok":false,"error":"Enter a valid Edge Add-ons / Chrome Web Store URL or 32-character extension ID"}"#.to_vec(),
-            );
-        };
-        let prefer_cws = parsed
-            .target
-            .to_ascii_lowercase()
-            .contains("chromewebstore.google.com");
-        let p = proxy.clone();
-        std::thread::spawn(move || match download_and_unpack_edge_crx(&ext_id, prefer_cws) {
-            Ok(dir) => {
-                let _ = p.send_event(AppEvent::ExtensionsInstall {
-                    path: dir.to_string_lossy().into_owned(),
-                });
-            }
-            Err(err) => {
-                let _ = p.send_event(AppEvent::ExtensionsOpDone(Err(err)));
-            }
-        });
-        return json_response(200, br#"{"ok":true}"#.to_vec());
-    }
-
-    if path == "/api/extensions/toggle" && method == Method::POST {
-        #[derive(Deserialize)]
-        struct ToggleReq {
-            id: String,
-            enabled: bool,
-        }
-        let Ok(parsed) = serde_json::from_slice::<ToggleReq>(req.body()) else {
-            return json_response(400, br#"{"ok":false,"error":"invalid json"}"#.to_vec());
-        };
-        if parsed.id.trim().is_empty() {
-            return json_response(400, br#"{"ok":false,"error":"missing id"}"#.to_vec());
-        }
-        let _ = proxy.send_event(AppEvent::ExtensionsToggle {
-            id: parsed.id,
-            enabled: parsed.enabled,
-        });
-        return json_response(200, br#"{"ok":true}"#.to_vec());
-    }
-
-    if path == "/api/extensions/remove" && method == Method::POST {
-        #[derive(Deserialize)]
-        struct RemoveReq {
-            id: String,
-        }
-        let Ok(parsed) = serde_json::from_slice::<RemoveReq>(req.body()) else {
-            return json_response(400, br#"{"ok":false,"error":"invalid json"}"#.to_vec());
-        };
-        if parsed.id.trim().is_empty() {
-            return json_response(400, br#"{"ok":false,"error":"missing id"}"#.to_vec());
-        }
-        let _ = proxy.send_event(AppEvent::ExtensionsRemove { id: parsed.id });
-        return json_response(200, br#"{"ok":true}"#.to_vec());
+    if let Some(resp) =
+        extensions::api::handle(&req, path, &method, extensions_cache, proxy)
+    {
+        return resp;
     }
 
     if path == "/api/import/browsers" && method == Method::GET {
@@ -5649,18 +5459,6 @@ fn refresh_bookmarks_tabs(tabs: &TabManager) {
     }
 }
 
-fn refresh_extensions_tabs(tabs: &TabManager) {
-    for tab in tabs.tabs() {
-        if normalize_internal_url(&tab.url) == INTERNAL_EXTENSIONS_URL
-            && let Some(wv) = tab.webview.as_ref()
-        {
-            let _ = wv.evaluate_script(
-                "window.__lumenRefreshExtensions && window.__lumenRefreshExtensions();",
-            );
-        }
-    }
-}
-
 fn cached_download_cover(
     path: &Path,
     media_kind: &str,
@@ -5728,202 +5526,6 @@ fn parse_http_range_spec(range_str: &str, total_len: u64) -> Result<(u64, u64), 
         parsed_e.min(max_end)
     };
     Ok((s, e))
-}
-
-fn is_crx_id_segment(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| matches!(b, b'a'..=b'p' | b'A'..=b'P'))
-}
-
-fn extract_edge_extension_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if is_crx_id_segment(trimmed) {
-        return Some(trimmed.to_ascii_lowercase());
-    }
-    let parsed = Url::parse(trimmed).ok()?;
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    if host != "microsoftedge.microsoft.com" && host != "chromewebstore.google.com" {
-        return None;
-    }
-    parsed
-        .path_segments()?
-        .find(|seg| is_crx_id_segment(seg))
-        .map(|s| s.to_ascii_lowercase())
-}
-
-fn extension_launch_url(ext_id: &str) -> Option<String> {
-    if !is_crx_id_segment(ext_id) {
-        return None;
-    }
-    let manifest_path = app_data_root()
-        .join("extensions")
-        .join(ext_id.to_ascii_lowercase())
-        .join("manifest.json");
-    let raw = std::fs::read_to_string(manifest_path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let rel = val
-        .get("options_ui")
-        .and_then(|o| o.get("page"))
-        .and_then(|v| v.as_str())
-        .or_else(|| val.get("options_page").and_then(|v| v.as_str()))
-        .or_else(|| {
-            val.get("action")
-                .and_then(|a| a.get("default_popup"))
-                .and_then(|v| v.as_str())
-        })
-        .or_else(|| {
-            val.get("browser_action")
-                .and_then(|a| a.get("default_popup"))
-                .and_then(|v| v.as_str())
-        })?
-        .trim()
-        .trim_start_matches('/');
-    if rel.is_empty() || rel.contains("..") || rel.contains('\\') {
-        return None;
-    }
-    Some(format!("chrome-extension://{}/{rel}", ext_id.to_ascii_lowercase()))
-}
-
-fn fetch_crx_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
-    let mut resp = agent
-        .get(url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
-        .call()
-        .map_err(|e| format!("Store download failed: {e}"))?;
-    let mut bytes = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take(64 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("CRX read failed: {e}"))?;
-    if !bytes.starts_with(b"Cr24") && !bytes.windows(4).any(|w| w == b"PK\x03\x04") {
-        return Err("Store returned an invalid extension package".to_string());
-    }
-    Ok(bytes)
-}
-
-fn download_and_unpack_edge_crx(ext_id: &str, prefer_cws: bool) -> Result<PathBuf, String> {
-    let edge_url = format!(
-        "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&prod=edgecrx&prodchannel=&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
-    );
-    let cws_url = format!(
-        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.0.0&acceptformat=crx2,crx3&x=id%3D{ext_id}%26uc"
-    );
-    let agent = build_suggestions_agent();
-    let urls = if prefer_cws {
-        [cws_url, edge_url]
-    } else {
-        [edge_url, cws_url]
-    };
-    let mut bytes = None;
-    let mut last_err = String::from("Extension download failed");
-    for u in urls {
-        match fetch_crx_bytes(&agent, &u) {
-            Ok(b) => {
-                bytes = Some(b);
-                break;
-            }
-            Err(err) => last_err = err,
-        }
-    }
-    let bytes = bytes.ok_or(last_err)?;
-
-    let dest = app_data_root().join("extensions").join(ext_id);
-    if dest.exists() {
-        let _ = std::fs::remove_dir_all(&dest);
-    }
-    std::fs::create_dir_all(&dest).map_err(|e| format!("Extensions dir error: {e}"))?;
-    unpack_crx_zip_to_dir(&bytes, &dest)?;
-    if !dest.join("manifest.json").is_file() {
-        return Err("Downloaded package did not contain manifest.json".to_string());
-    }
-    Ok(dest)
-}
-
-fn unpack_crx_zip_to_dir(crx: &[u8], dest_dir: &Path) -> Result<(), String> {
-    let zip_start = if crx.starts_with(b"Cr24") && crx.len() >= 12 {
-        let ver = u32::from_le_bytes([crx[4], crx[5], crx[6], crx[7]]);
-        if ver == 3 {
-            let hdr_len = u32::from_le_bytes([crx[8], crx[9], crx[10], crx[11]]) as usize;
-            12usize.saturating_add(hdr_len)
-        } else {
-            crx.windows(4)
-                .position(|w| w == b"PK\x03\x04")
-                .ok_or_else(|| "Invalid CRX archive".to_string())?
-        }
-    } else {
-        crx.windows(4)
-            .position(|w| w == b"PK\x03\x04")
-            .ok_or_else(|| "Invalid CRX/ZIP archive".to_string())?
-    };
-
-    let zip = crx.get(zip_start..).ok_or_else(|| "Truncated CRX archive".to_string())?;
-    let eocd_min = zip.len().saturating_sub(65_557);
-    let eocd_pos = zip[eocd_min..]
-        .windows(4)
-        .rposition(|w| w == b"PK\x05\x06")
-        .map(|p| eocd_min + p)
-        .ok_or_else(|| "ZIP central directory missing".to_string())?;
-    if eocd_pos + 22 > zip.len() {
-        return Err("Truncated ZIP EOCD".to_string());
-    }
-    let cd_size = u32::from_le_bytes([zip[eocd_pos + 12], zip[eocd_pos + 13], zip[eocd_pos + 14], zip[eocd_pos + 15]]) as usize;
-    let cd_off = u32::from_le_bytes([zip[eocd_pos + 16], zip[eocd_pos + 17], zip[eocd_pos + 18], zip[eocd_pos + 19]]) as usize;
-    let cd_end = cd_off.checked_add(cd_size).filter(|&end| end <= zip.len()).ok_or_else(|| "Invalid ZIP central directory bounds".to_string())?;
-
-    let mut pos = cd_off;
-    while pos + 46 <= cd_end {
-        if &zip[pos..pos + 4] != b"PK\x01\x02" {
-            break;
-        }
-        let method = u16::from_le_bytes([zip[pos + 10], zip[pos + 11]]);
-        let comp_size = u32::from_le_bytes([zip[pos + 20], zip[pos + 21], zip[pos + 22], zip[pos + 23]]) as usize;
-        let name_len = u16::from_le_bytes([zip[pos + 28], zip[pos + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([zip[pos + 30], zip[pos + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([zip[pos + 32], zip[pos + 33]]) as usize;
-        let local_off = u32::from_le_bytes([zip[pos + 42], zip[pos + 43], zip[pos + 44], zip[pos + 45]]) as usize;
-        let name_start = pos + 46;
-        let next_pos = name_start + name_len + extra_len + comment_len;
-        if next_pos > cd_end {
-            return Err("Truncated ZIP entry".to_string());
-        }
-        let raw_name = std::str::from_utf8(&zip[name_start..name_start + name_len]).unwrap_or("");
-        pos = next_pos;
-
-        if raw_name.is_empty() || raw_name.ends_with('/') {
-            continue;
-        }
-        let rel = Path::new(raw_name);
-        if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))) {
-            continue;
-        }
-        if local_off + 30 > zip.len() || &zip[local_off..local_off + 4] != b"PK\x03\x04" {
-            return Err("Invalid local ZIP header".to_string());
-        }
-        let l_name_len = u16::from_le_bytes([zip[local_off + 26], zip[local_off + 27]]) as usize;
-        let l_extra_len = u16::from_le_bytes([zip[local_off + 28], zip[local_off + 29]]) as usize;
-        let data_start = local_off + 30 + l_name_len + l_extra_len;
-        let data_end = data_start.checked_add(comp_size).filter(|&e| e <= zip.len()).ok_or_else(|| "Invalid ZIP payload bounds".to_string())?;
-        let payload = &zip[data_start..data_end];
-
-        let out_bytes = match method {
-            0 => payload.to_vec(),
-            8 => {
-                let dec = flate2::read::DeflateDecoder::new(payload);
-                let mut buf = Vec::new();
-                dec.take(32 * 1024 * 1024)
-                    .read_to_end(&mut buf)
-                    .map_err(|e| format!("Deflate unpack error: {e}"))?;
-                buf
-            }
-            _ => return Err(format!("Unsupported ZIP compression method: {method}")),
-        };
-        let out_path = dest_dir.join(rel);
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("Unpack mkdir error: {e}"))?;
-        }
-        std::fs::write(&out_path, &out_bytes).map_err(|e| format!("Unpack write error: {e}"))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -6041,22 +5643,6 @@ mod tests {
         assert!(!bad_err.contains("href=\"javascript:alert(1)\""));
         let good_err = render_error_html("https://example.com", "timeout");
         assert!(good_err.contains("href=\"https://example.com\""));
-    }
-
-    #[test]
-    fn extracts_edge_extension_id_from_url_or_bare_id() {
-        assert_eq!(
-            extract_edge_extension_id("odfafepnkmbhccpbejgmiehpchacaeak"),
-            Some("odfafepnkmbhccpbejgmiehpchacaeak".to_string())
-        );
-        assert_eq!(
-            extract_edge_extension_id(
-                "https://microsoftedge.microsoft.com/addons/detail/ublock-origin/ODFAFEPNKMBHCCPBEJGMIEHPCHACAEAK?hl=en-US"
-            ),
-            Some("odfafepnkmbhccpbejgmiehpchacaeak".to_string())
-        );
-        assert_eq!(extract_edge_extension_id("https://evil.example/abc"), None);
-        assert_eq!(extract_edge_extension_id("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), None);
     }
 
     #[test]

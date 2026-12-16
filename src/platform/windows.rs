@@ -36,22 +36,20 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2, ICoreWebView2_4,
-    ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_22,
-    ICoreWebView2_3, ICoreWebView2_19, ICoreWebView2BrowserExtension, ICoreWebView2Deferral,
+    ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_15, ICoreWebView2_22,
+    ICoreWebView2_3, ICoreWebView2_19, ICoreWebView2Deferral,
     ICoreWebView2DownloadOperation, ICoreWebView2Environment9,
-    ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Profile7,
+    ICoreWebView2PermissionRequestedEventArgs,
     ICoreWebView2Settings4, ICoreWebView2Settings6,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
     BytesReceivedChangedEventHandler, ContainsFullScreenElementChangedEventHandler,
     ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
     DownloadStartingEventHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
     HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
-    ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
     SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
     WebResourceRequestedEventHandler, take_pwstr,
 };
@@ -88,6 +86,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{BOOL, HSTRING, Interface, PWSTR, w};
 use wry::{WebView, WebViewExtWindows};
+
+mod extensions;
 
 pub struct WindowsBackend {
     downloads: Arc<Mutex<HashMap<DownloadId, ICoreWebView2DownloadOperation>>>,
@@ -397,37 +397,7 @@ impl PlatformBackend for WindowsBackend {
         webview: &WebView,
         on_done: Box<dyn FnOnce(Result<Vec<ExtensionInfo>, String>) + Send>,
     ) {
-        let Some(profile) = profile7_from_webview(webview) else {
-            on_done(Err("WebView2 profile extensions API unavailable".to_string()));
-            return;
-        };
-        let cb = Arc::new(Mutex::new(Some(on_done)));
-        let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
-            let res = if let Err(e) = hr {
-                Err(format!("GetBrowserExtensions failed: {e}"))
-            } else if let Some(list) = list {
-                let mut count = 0u32;
-                let _ = unsafe { list.Count(&mut count) };
-                let mut items = Vec::with_capacity(count as usize);
-                for i in 0..count {
-                    if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
-                        items.push(read_extension_info(&ext));
-                    }
-                }
-                Ok(items)
-            } else {
-                Ok(Vec::new())
-            };
-            if let Ok(mut g) = cb.lock()
-                && let Some(f) = g.take()
-            {
-                f(res);
-            }
-            Ok(())
-        }));
-        if let Err(e) = unsafe { profile.GetBrowserExtensions(&handler) } {
-            eprintln!("[Lumen Extensions] GetBrowserExtensions error: {e}");
-        }
+        extensions::list_extensions(webview, on_done);
     }
 
     fn install_extension(
@@ -436,36 +406,7 @@ impl PlatformBackend for WindowsBackend {
         folder_path: &str,
         on_done: Box<dyn FnOnce(Result<ExtensionInfo, String>) + Send>,
     ) {
-        let folder = folder_path.trim().trim_matches('"');
-        let p = Path::new(folder);
-        if !p.is_dir() || !p.join("manifest.json").is_file() {
-            on_done(Err("Folder must be an unpacked Edge/Chrome extension containing manifest.json".to_string()));
-            return;
-        }
-        let Some(profile) = profile7_from_webview(webview) else {
-            on_done(Err("WebView2 profile extensions API unavailable".to_string()));
-            return;
-        };
-        let folder_h = HSTRING::from(folder);
-        let cb = Arc::new(Mutex::new(Some(on_done)));
-        let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
-            let res = if let Err(e) = hr {
-                Err(format!("Failed to load extension: {e}"))
-            } else if let Some(ext) = ext {
-                Ok(read_extension_info(&ext))
-            } else {
-                Err("No extension handle returned".to_string())
-            };
-            if let Ok(mut g) = cb.lock()
-                && let Some(f) = g.take()
-            {
-                f(res);
-            }
-            Ok(())
-        }));
-        if let Err(e) = unsafe { profile.AddBrowserExtension(&folder_h, &handler) } {
-            eprintln!("[Lumen Extensions] AddBrowserExtension error: {e}");
-        }
+        extensions::install_extension(webview, folder_path, on_done);
     }
 
     fn set_extension_enabled(
@@ -475,7 +416,7 @@ impl PlatformBackend for WindowsBackend {
         enabled: bool,
         on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
     ) {
-        mutate_extension_by_id(webview, id, ExtensionAction::Enable(enabled), on_done);
+        extensions::set_extension_enabled(webview, id, enabled, on_done);
     }
 
     fn remove_extension(
@@ -484,7 +425,7 @@ impl PlatformBackend for WindowsBackend {
         id: &str,
         on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
     ) {
-        mutate_extension_by_id(webview, id, ExtensionAction::Remove, on_done);
+        extensions::remove_extension(webview, id, on_done);
     }
 
     fn install_shortcuts(
@@ -596,7 +537,7 @@ impl PlatformBackend for WindowsBackend {
         // Register store compatibility at WebView creation so document-start scripts always
         // run on the initial navigation to Edge Add-ons / Chrome Web Store.
         {
-            let compat_h = HSTRING::from(EDGE_ADDONS_COMPAT_JS);
+            let compat_h = HSTRING::from(extensions::EDGE_ADDONS_COMPAT_JS);
             unsafe {
                 let _ = core.AddScriptToExecuteOnDocumentCreated(&compat_h, None);
             }
@@ -1642,293 +1583,6 @@ fn read_istream_bytes_exact(stream: &IStream, max_bytes: usize) -> Option<Vec<u8
         out.extend_from_slice(&buf[..read as usize]);
     }
     Some(out)
-}
-
-fn profile7_from_webview(webview: &WebView) -> Option<ICoreWebView2Profile7> {
-    let wv13 = webview.webview().cast::<ICoreWebView2_13>().ok()?;
-    let profile = unsafe { wv13.Profile() }.ok()?;
-    profile.cast::<ICoreWebView2Profile7>().ok()
-}
-
-fn read_extension_info(ext: &ICoreWebView2BrowserExtension) -> ExtensionInfo {
-    let mut id_pwstr = PWSTR::null();
-    let _ = unsafe { ext.Id(&mut id_pwstr) };
-    let id = take_pwstr(id_pwstr);
-
-    let mut name_pwstr = PWSTR::null();
-    let _ = unsafe { ext.Name(&mut name_pwstr) };
-    let name = take_pwstr(name_pwstr);
-
-    let mut enabled_b = BOOL::from(true);
-    let _ = unsafe { ext.IsEnabled(&mut enabled_b) };
-
-    ExtensionInfo {
-        id,
-        name,
-        enabled: enabled_b.as_bool(),
-    }
-}
-
-const EDGE_ADDONS_COMPAT_JS: &str = r#"(function(){
-  try {
-    var host = (location.hostname || '').toLowerCase();
-    if (host !== 'microsoftedge.microsoft.com' && host !== 'chromewebstore.google.com') return;
-
-    var rawUa = navigator.userAgent || '';
-    var edgMatch = rawUa.match(/(?:Edg|Chrome)\/([\d.]+)/);
-    var fullVer = (edgMatch && edgMatch[1]) ? edgMatch[1] : '131.0.0.0';
-    var major = fullVer.split('.')[0] || '131';
-    if (rawUa.indexOf('WebView2') !== -1 || rawUa.indexOf('Edg/') === -1) {
-      var cleanUa = rawUa.replace(/\s*WebView2\b/g, '');
-      if (cleanUa.indexOf('Edg/') === -1) cleanUa += ' Edg/' + fullVer;
-      try {
-        Object.defineProperty(navigator, 'userAgent', { configurable: true, get: function(){ return cleanUa; } });
-      } catch(_) {}
-    }
-
-    var origUad = navigator.userAgentData;
-    var mapBrand = function(b) {
-      if (!b) return b;
-      return b.brand === 'Microsoft Edge WebView2' ? { brand: 'Microsoft Edge', version: b.version || major } : b;
-    };
-    var fixedBrands = (origUad && Array.isArray(origUad.brands) && origUad.brands.length)
-      ? origUad.brands.map(mapBrand)
-      : [
-          { brand: 'Microsoft Edge', version: major },
-          { brand: 'Chromium', version: major },
-          { brand: 'Not_A Brand', version: '24' }
-        ];
-    if (!fixedBrands.some(function(b){ return b && b.brand === 'Microsoft Edge'; })) {
-      fixedBrands.unshift({ brand: 'Microsoft Edge', version: major });
-    }
-    var fullList = [
-      { brand: 'Microsoft Edge', version: fullVer },
-      { brand: 'Chromium', version: fullVer },
-      { brand: 'Not_A Brand', version: '24.0.0.0' }
-    ];
-    var proxyUad = {
-      brands: fixedBrands,
-      mobile: false,
-      platform: (origUad && origUad.platform) ? origUad.platform : 'Windows',
-      getHighEntropyValues: function(hints) {
-        if (origUad && typeof origUad.getHighEntropyValues === 'function') {
-          return origUad.getHighEntropyValues(hints).then(function(vals) {
-            var out = Object.assign({}, vals || {});
-            out.brands = fixedBrands;
-            out.fullVersionList = (Array.isArray(out.fullVersionList) && out.fullVersionList.length)
-              ? out.fullVersionList.map(mapBrand)
-              : fullList;
-            if (!out.uaFullVersion) out.uaFullVersion = fullVer;
-            if (!out.platform) out.platform = 'Windows';
-            if (!out.platformVersion) out.platformVersion = '15.0.0';
-            if (!out.architecture) out.architecture = 'x86';
-            if (!out.bitness) out.bitness = '64';
-            return out;
-          }).catch(function() {
-            return { brands: fixedBrands, mobile: false, platform: 'Windows', platformVersion: '15.0.0', architecture: 'x86', bitness: '64', model: '', uaFullVersion: fullVer, fullVersionList: fullList };
-          });
-        }
-        return Promise.resolve({
-          brands: fixedBrands, mobile: false, platform: 'Windows', platformVersion: '15.0.0',
-          architecture: 'x86', bitness: '64', model: '', uaFullVersion: fullVer, fullVersionList: fullList
-        });
-      },
-      toJSON: function() { return { brands: fixedBrands, mobile: false, platform: 'Windows' }; }
-    };
-    try {
-      Object.defineProperty(navigator, 'userAgentData', { configurable: true, get: function(){ return proxyUad; } });
-    } catch(_) {}
-
-    if (!window.chrome) window.chrome = {};
-    if (!window.chrome.webstorePrivate) {
-      window.chrome.webstorePrivate = {
-        getBrowserLogin: function(cb){ if (cb) cb(''); },
-        getStoreLogin: function(cb){ if (cb) cb(''); },
-        getIsLauncherEnabled: function(cb){ if (cb) cb(false); },
-        isInIncognitoMode: function(cb){ if (cb) cb(false); },
-        beginInstallWithManifest3: function(details, cb){ if (cb) cb('success'); },
-        completeInstall: function(id, cb){ if (cb) cb(); },
-        getExtensionStatus: function(id, manifest, cb){ if (cb) cb('installable'); }
-      };
-    }
-    if (!window.chrome.edgeMarketingPagePrivate) {
-      window.chrome.edgeMarketingPagePrivate = {
-        getFeatureFlags: function(cb){ if (cb) cb({}); }
-      };
-    }
-
-    var currentExtId = function() {
-      var m = (location.pathname || '').match(/\/([a-p]{32})(?:\/|$)/i);
-      return m ? m[1].toLowerCase() : null;
-    };
-    var triggerLumenInstall = function(extId) {
-      if (!extId) return;
-      location.href = 'lumen://localhost/extensions?install=' + encodeURIComponent(location.href);
-    };
-
-    var enhanceStoreUi = function() {
-      var extId = currentExtId();
-      var pill = document.getElementById('lumen-store-install-pill');
-      if (!extId) {
-        if (pill) pill.remove();
-        return;
-      }
-      var btns = document.querySelectorAll('button, [role="button"]');
-      for (var i = 0; i < btns.length; i++) {
-        var b = btns[i];
-        if (!b || b.id === 'lumen-store-install-pill') continue;
-        var txt = (b.innerText || b.textContent || '').trim().toLowerCase();
-        if (txt === 'get' || txt === 'add extension' || txt === 'add to chrome' || txt === 'add to edge') {
-          if (b.disabled) b.disabled = false;
-          b.removeAttribute('disabled');
-          b.setAttribute('aria-disabled', 'false');
-          b.style.pointerEvents = 'auto';
-          b.style.opacity = '1';
-          b.style.cursor = 'pointer';
-          if (txt === 'get' && !b.dataset.lumenLabeled) {
-            b.dataset.lumenLabeled = '1';
-            b.title = 'Install extension directly in Lumen';
-          }
-        }
-      }
-      if (!pill && document.body) {
-        pill = document.createElement('button');
-        pill.id = 'lumen-store-install-pill';
-        pill.type = 'button';
-        pill.textContent = 'Install in Lumen';
-        pill.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483647;padding:10px 16px;border:none;border-radius:999px;background:#0a84ff;color:#fff;font:600 13px/1 system-ui,-apple-system,Segoe UI,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.32);cursor:pointer;';
-        pill.addEventListener('click', function(e) {
-          e.preventDefault();
-          e.stopPropagation();
-          triggerLumenInstall(currentExtId());
-        });
-        document.body.appendChild(pill);
-      }
-    };
-
-    var handleStoreTrigger = function(e) {
-      var extId = currentExtId();
-      if (!extId) return;
-      var btn = e.target && e.target.closest && e.target.closest('button, [role="button"]');
-      if (!btn || btn.id === 'lumen-store-install-pill') return;
-      var txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
-      if (txt === 'get' || txt === 'add extension' || txt === 'add to chrome' || txt === 'add to edge') {
-        e.preventDefault();
-        e.stopPropagation();
-        triggerLumenInstall(extId);
-      }
-    };
-    document.addEventListener('pointerdown', handleStoreTrigger, true);
-    document.addEventListener('click', handleStoreTrigger, true);
-
-    var obsTimer = 0;
-    var scheduleEnhance = function() {
-      if (obsTimer) return;
-      obsTimer = setTimeout(function() {
-        obsTimer = 0;
-        enhanceStoreUi();
-      }, 120);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', function() {
-        enhanceStoreUi();
-        if (document.body && typeof MutationObserver === 'function') {
-          new MutationObserver(scheduleEnhance).observe(document.body, { childList: true, subtree: true });
-        }
-      });
-    } else {
-      enhanceStoreUi();
-      if (document.body && typeof MutationObserver === 'function') {
-        new MutationObserver(scheduleEnhance).observe(document.body, { childList: true, subtree: true });
-      }
-    }
-  } catch(_) {}
-})();"#;
-
-enum ExtensionAction {
-    Enable(bool),
-    Remove,
-}
-
-fn mutate_extension_by_id(
-    webview: &WebView,
-    target_id: &str,
-    action: ExtensionAction,
-    on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
-) {
-    let Some(profile) = profile7_from_webview(webview) else {
-        on_done(Err("WebView2 profile extensions API unavailable".to_string()));
-        return;
-    };
-    let target = target_id.trim().to_string();
-    let cb = Arc::new(Mutex::new(Some(on_done)));
-    let list_handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
-        if let Err(e) = hr {
-            if let Ok(mut g) = cb.lock()
-                && let Some(f) = g.take()
-            {
-                f(Err(format!("GetBrowserExtensions failed: {e}")));
-            }
-            return Ok(());
-        }
-        let Some(list) = list else {
-            if let Ok(mut g) = cb.lock()
-                && let Some(f) = g.take()
-            {
-                f(Err("Extension not found".to_string()));
-            }
-            return Ok(());
-        };
-        let mut count = 0u32;
-        let _ = unsafe { list.Count(&mut count) };
-        let mut matched: Option<ICoreWebView2BrowserExtension> = None;
-        for i in 0..count {
-            if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
-                let info = read_extension_info(&ext);
-                if info.id == target {
-                    matched = Some(ext);
-                    break;
-                }
-            }
-        }
-        let Some(ext) = matched else {
-            if let Ok(mut g) = cb.lock()
-                && let Some(f) = g.take()
-            {
-                f(Err("Extension not found".to_string()));
-            }
-            return Ok(());
-        };
-        let cb_inner = Arc::clone(&cb);
-        match action {
-            ExtensionAction::Enable(en) => {
-                let h = BrowserExtensionEnableCompletedHandler::create(Box::new(move |err| {
-                    if let Ok(mut g) = cb_inner.lock()
-                        && let Some(f) = g.take()
-                    {
-                        f(err.map_err(|e| format!("Enable failed: {e}")));
-                    }
-                    Ok(())
-                }));
-                let _ = unsafe { ext.Enable(en, &h) };
-            }
-            ExtensionAction::Remove => {
-                let h = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |err| {
-                    if let Ok(mut g) = cb_inner.lock()
-                        && let Some(f) = g.take()
-                    {
-                        f(err.map_err(|e| format!("Remove failed: {e}")));
-                    }
-                    Ok(())
-                }));
-                let _ = unsafe { ext.Remove(&h) };
-            }
-        }
-        Ok(())
-    }));
-    if let Err(e) = unsafe { profile.GetBrowserExtensions(&list_handler) } {
-        eprintln!("[Lumen Extensions] mutate GetBrowserExtensions error: {e}");
-    }
 }
 
 #[cfg(test)]
