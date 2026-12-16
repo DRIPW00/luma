@@ -136,6 +136,11 @@ pub trait PlatformBackend {
         on_done: Box<dyn FnOnce(Result<(), String>) + Send>,
     );
 
+    /// Shows a native menu at the mouse pointer and returns the chosen item's index.
+    fn choose_from_menu(&self, window: &Window, items: &[String]) -> Option<usize>;
+    /// Calls `on_dismiss` when an extension popup loses focus or closes itself.
+    fn watch_popup(&self, webview: &WebView, on_dismiss: Box<dyn Fn() + Send + Sync>);
+
     fn install_shortcuts(
         &self,
         webview: &WebView,

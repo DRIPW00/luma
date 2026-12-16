@@ -2,6 +2,7 @@
 //!
 //! - [`events`]: app-loop handling of extension operations (list, install, toggle, remove).
 //! - [`api`]: the `lumen://localhost/api/extensions*` endpoints used by `extensions.html`.
+//! - `popup`: the toolbar extensions menu and popup window.
 //! - `registry`: per-profile record of installed extensions and their folders.
 //! - `store`: Edge Add-ons / Chrome Web Store ID parsing, CRX download and launch pages.
 //! - `crx`: unpacking CRX / ZIP archives into an unpacked extension folder.
@@ -12,6 +13,7 @@
 pub(super) mod api;
 mod crx;
 pub(super) mod events;
+pub(super) mod popup;
 mod registry;
 mod store;
 
@@ -115,6 +117,15 @@ fn profile_dir(profiles: &Mutex<ProfileManager>, profile_id: &str) -> Option<Pat
 pub(super) enum ExtensionEvent {
     /// Re-read a profile's extension list.
     Sync { profile_id: String },
+    /// The toolbar Extensions button was pressed.
+    MenuRequested { profile_id: String },
+    /// The extension list for the toolbar menu has been read.
+    MenuReady {
+        profile_id: String,
+        result: Result<Vec<ExtensionInfo>, String>,
+    },
+    /// The toolbar popup lost focus or asked to close.
+    ClosePopup,
     /// The "Install in Lumen" button was used on a store page.
     StorePageInstall { profile_id: String, url: String },
     /// Load a prepared extension folder.

@@ -525,6 +525,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = webview_data_dir();
     let mut web_context = WebContext::new(Some(data_dir));
 
+    let mut extension_popup = extensions::popup::ExtensionPopup::default();
     let mut tabs = TabManager::new(INTERNAL_NEWTAB_URL.to_string());
     if !effective_private && settings.restore_session {
         let saved = storage.load_session();
@@ -653,6 +654,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     platform.trim_process_memory();
                     return;
                 }
+                extension_popup.close();
                 sync_all_bounds(
                     &window,
                     &tabs,
@@ -1425,9 +1427,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     refresh_bookmarks_tabs(&tabs);
                 }
-                AppEvent::Extension(event) => {
-                    extensions::events::handle(event, &tabs, &env, platform.as_ref());
-                }
+                AppEvent::Extension(event) => match event {
+                    extensions::ExtensionEvent::MenuReady { profile_id, result } => {
+                        extension_popup.show_menu(
+                            &profile_id,
+                            result,
+                            &window,
+                            &mut web_context,
+                            &tabs,
+                            &env,
+                            current_theme,
+                            platform.as_ref(),
+                        );
+                    }
+                    extensions::ExtensionEvent::ClosePopup => extension_popup.close(),
+                    other => extensions::events::handle(other, &tabs, &env, platform.as_ref()),
+                },
                 AppEvent::PermissionRequest {
                     profile_id,
                     tab_id,
@@ -2418,7 +2433,17 @@ fn handle_ui_command(
                 platform,
             );
         }
-        UiCommand::OpenExtensions => {
+        UiCommand::OpenExtensionsMenu
+            if cfg!(target_os = "windows") && !env.is_effective_private() =>
+        {
+            let _ = env.proxy.send_event(AppEvent::Extension(
+                extensions::ExtensionEvent::MenuRequested {
+                    profile_id: env.active_profile_id.clone(),
+                },
+            ));
+        }
+        // Where the menu is unavailable, the page explains why.
+        UiCommand::OpenExtensions | UiCommand::OpenExtensionsMenu => {
             open_or_navigate_internal(
                 INTERNAL_EXTENSIONS_URL,
                 window,

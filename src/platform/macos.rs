@@ -124,6 +124,12 @@ impl PlatformBackend for MacosBackend {
         on_done(Ok(Vec::new()));
     }
 
+    fn choose_from_menu(&self, _window: &Window, _items: &[String]) -> Option<usize> {
+        None
+    }
+
+    fn watch_popup(&self, _webview: &WebView, _on_dismiss: Box<dyn Fn() + Send + Sync>) {}
+
     fn install_extension(
         &self,
         webview: &WebView,

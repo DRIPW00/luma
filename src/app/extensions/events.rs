@@ -34,6 +34,19 @@ pub(in crate::app) fn handle(
                 None => done(Err(NO_PAGE.to_string())),
             }
         }
+        ExtensionEvent::MenuRequested { profile_id } => {
+            let p = env.proxy.clone();
+            let pid = profile_id.clone();
+            let done: ListCallback = Box::new(move |result| {
+                send(&p, ExtensionEvent::MenuReady { profile_id: pid, result });
+            });
+            match webview_of(&profile_id) {
+                Some(wv) => platform.list_extensions(wv, done),
+                None => done(Err(NO_PAGE.to_string())),
+            }
+        }
+        // These need the window, so the app loop handles them itself.
+        ExtensionEvent::MenuReady { .. } | ExtensionEvent::ClosePopup => {}
         ExtensionEvent::StorePageInstall { profile_id, url } => {
             let is_private = env.is_private
                 || env

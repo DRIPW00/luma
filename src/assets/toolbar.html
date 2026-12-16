@@ -659,7 +659,7 @@
       btnDownloads.addEventListener("click", () => send({ type: "toggle_downloads_panel" }));
       btnBookmark.addEventListener("click", () => send({ type: "toggle_bookmark" }));
       btnBookmarks.addEventListener("click", () => send({ type: "open_bookmarks" }));
-      btnExtensions.addEventListener("click", () => send({ type: "open_extensions" }));
+      btnExtensions.addEventListener("click", () => send({ type: "open_extensions_menu" }));
 
       addressInput.addEventListener("mousedown", () => {
         if (!isInputFocused) {

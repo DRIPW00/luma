@@ -428,6 +428,14 @@ impl PlatformBackend for WindowsBackend {
         extensions::remove_extension(webview, id, on_done);
     }
 
+    fn choose_from_menu(&self, window: &Window, items: &[String]) -> Option<usize> {
+        extensions::choose_from_menu(HWND(window.hwnd() as _), items)
+    }
+
+    fn watch_popup(&self, webview: &WebView, on_dismiss: Box<dyn Fn() + Send + Sync>) {
+        extensions::watch_popup(webview, on_dismiss);
+    }
+
     fn install_shortcuts(
         &self,
         webview: &WebView,

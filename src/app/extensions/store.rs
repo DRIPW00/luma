@@ -79,21 +79,28 @@ pub(super) fn parse_manifest(raw: &str) -> Option<serde_json::Value> {
     serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
 }
 
-/// The options page, or failing that the toolbar popup, named by a manifest.
+/// The options page named by a manifest, opened by the "Open" button.
 pub(super) fn launch_page(manifest: &serde_json::Value) -> Option<String> {
-    [
-        "/options_ui/page",
-        "/options_page",
-        "/action/default_popup",
-        "/browser_action/default_popup",
-    ]
-    .iter()
-    .filter_map(|pointer| manifest.pointer(pointer)?.as_str())
-    .map(|page| page.trim().trim_start_matches('/'))
-    .find(|page| {
-        !page.is_empty() && !page.contains('\\') && !page.split('/').any(|part| part == "..")
-    })
-    .map(str::to_string)
+    first_page(manifest, &["/options_ui/page", "/options_page"])
+}
+
+/// The toolbar popup named by a manifest.
+pub(super) fn popup_page(manifest: &serde_json::Value) -> Option<String> {
+    first_page(
+        manifest,
+        &["/action/default_popup", "/browser_action/default_popup"],
+    )
+}
+
+fn first_page(manifest: &serde_json::Value, pointers: &[&str]) -> Option<String> {
+    pointers
+        .iter()
+        .filter_map(|pointer| manifest.pointer(pointer)?.as_str())
+        .map(|page| page.trim().trim_start_matches('/'))
+        .find(|page| {
+            !page.is_empty() && !page.contains('\\') && !page.split('/').any(|part| part == "..")
+        })
+        .map(str::to_string)
 }
 
 /// Writes the store's public key into the manifest so that the unpacked
@@ -245,17 +252,16 @@ mod tests {
     }
 
     #[test]
-    fn launch_page_skips_empty_and_unsafe_entries() {
-        let page = |json: &str| launch_page(&parse_manifest(json)?);
+    fn options_and_popup_pages_skip_empty_and_unsafe_entries() {
+        let manifest = |json: &str| parse_manifest(json).unwrap();
+        let both = manifest(r#"{"options_ui":{"page":""},"options_page":"o.html","action":{"default_popup":"/popup.html"}}"#);
+        assert_eq!(launch_page(&both), Some("o.html".to_string()));
+        assert_eq!(popup_page(&both), Some("popup.html".to_string()));
         assert_eq!(
-            page(r#"{"options_ui":{"page":""},"action":{"default_popup":"/popup.html"}}"#),
-            Some("popup.html".to_string())
-        );
-        assert_eq!(
-            page("\u{feff}{\"options_page\":\"options..html\"}"),
+            launch_page(&manifest("\u{feff}{\"options_page\":\"options..html\"}")),
             Some("options..html".to_string())
         );
-        assert_eq!(page(r#"{"options_page":"a/../../b.html"}"#), None);
+        assert_eq!(launch_page(&manifest(r#"{"options_page":"a/../../b.html"}"#)), None);
     }
 
     #[test]

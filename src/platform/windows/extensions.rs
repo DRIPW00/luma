@@ -13,9 +13,14 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Profile7,
 };
 use webview2_com::{
-    BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
+    BrowserExtensionEnableCompletedHandler, FocusChangedEventHandler, WindowCloseRequestedEventHandler, BrowserExtensionRemoveCompletedHandler,
     ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
     WebMessageReceivedEventHandler, take_pwstr,
+};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_STRING, SetForegroundWindow,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TrackPopupMenu,
 };
 use windows_core::{BOOL, HSTRING, Interface, PWSTR};
 use wry::{WebView, WebViewExtWindows};
@@ -64,6 +69,50 @@ fn is_store_page(source: &str) -> bool {
                 Some("microsoftedge.microsoft.com" | "chromewebstore.google.com")
             )
     })
+}
+
+/// Shows a popup menu at the mouse pointer. Returns `None` if it is dismissed.
+pub(super) fn choose_from_menu(hwnd: HWND, items: &[String]) -> Option<usize> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (index, item) in items.iter().enumerate() {
+            // A single `&` would mark a keyboard shortcut instead of being shown.
+            let text = HSTRING::from(item.replace('&', "&&"));
+            // IDs start at 1 because 0 means nothing was chosen.
+            let _ = AppendMenuW(menu, MF_STRING, index + 1, &text);
+        }
+        let mut pointer = POINT::default();
+        let _ = GetCursorPos(&mut pointer);
+        let _ = SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN,
+            pointer.x,
+            pointer.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        usize::try_from(chosen.0).ok()?.checked_sub(1)
+    }
+}
+
+/// Reports when a popup should be closed: it lost focus or called `window.close()`.
+pub(super) fn watch_popup(webview: &WebView, on_dismiss: Box<dyn Fn() + Send + Sync>) {
+    let on_dismiss = Arc::new(on_dismiss);
+    let mut token = 0i64;
+    let dismiss = Arc::clone(&on_dismiss);
+    let lost_focus = FocusChangedEventHandler::create(Box::new(move |_, _| {
+        dismiss();
+        Ok(())
+    }));
+    let _ = unsafe { webview.controller().add_LostFocus(&lost_focus, &mut token) };
+    let close = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+        on_dismiss();
+        Ok(())
+    }));
+    let _ = unsafe { webview.webview().add_WindowCloseRequested(&close, &mut token) };
 }
 
 type Callback<T> = Box<dyn FnOnce(Result<T, String>) + Send>;

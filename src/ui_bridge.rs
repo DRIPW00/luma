@@ -46,6 +46,7 @@ pub enum UiCommand {
     OpenSettings,
     OpenHistory,
     OpenExtensions,
+    OpenExtensionsMenu,
     OpenTabShield { id: TabId },
     OpenProfileWheel,
     SwitchProfile { id: String },
