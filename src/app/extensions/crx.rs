@@ -1,91 +1,419 @@
 //! Unpacks CRX2 / CRX3 / plain ZIP archives into an unpacked extension folder.
+//!
+//! Unpacking is strict: anything that would leave a partial or altered extension
+//! on disk is an error.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 
-pub(super) fn unpack_crx_zip_to_dir(crx: &[u8], dest_dir: &Path) -> Result<(), String> {
-    let zip_start = if crx.starts_with(b"Cr24") && crx.len() >= 12 {
-        let ver = u32::from_le_bytes([crx[4], crx[5], crx[6], crx[7]]);
-        if ver == 3 {
-            let hdr_len = u32::from_le_bytes([crx[8], crx[9], crx[10], crx[11]]) as usize;
-            12usize.saturating_add(hdr_len)
+const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
+
+const LOCAL_SIG: &[u8] = b"PK\x03\x04";
+const CENTRAL_SIG: &[u8] = b"PK\x01\x02";
+const END_SIG: &[u8] = b"PK\x05\x06";
+const END_LEN: usize = 22;
+const FLAG_ENCRYPTED: u16 = 1;
+const FLAG_UTF8: u16 = 1 << 11;
+
+/// CP437 code points 0x80..=0xFF, the ZIP default when the UTF-8 flag is not set.
+const CP437_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
+
+struct Entry<'a> {
+    name: String,
+    flags: u16,
+    method: u16,
+    crc: u32,
+    compressed: &'a [u8],
+    size: u64,
+}
+
+fn u16_at(data: &[u8], at: usize) -> Result<u16, String> {
+    data.get(at..at + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .ok_or_else(|| "Truncated archive".to_string())
+}
+
+fn u32_at(data: &[u8], at: usize) -> Result<u32, String> {
+    data.get(at..at + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or_else(|| "Truncated archive".to_string())
+}
+
+/// Returns the ZIP part of a CRX2 / CRX3 package, or the input if it is a plain ZIP.
+fn zip_payload(data: &[u8]) -> Result<&[u8], String> {
+    if !data.starts_with(b"Cr24") {
+        return if data.starts_with(LOCAL_SIG) {
+            Ok(data)
         } else {
-            crx.windows(4)
-                .position(|w| w == b"PK\x03\x04")
-                .ok_or_else(|| "Invalid CRX archive".to_string())?
-        }
-    } else {
-        crx.windows(4)
-            .position(|w| w == b"PK\x03\x04")
-            .ok_or_else(|| "Invalid CRX/ZIP archive".to_string())?
-    };
-
-    let zip = crx.get(zip_start..).ok_or_else(|| "Truncated CRX archive".to_string())?;
-    let eocd_min = zip.len().saturating_sub(65_557);
-    let eocd_pos = zip[eocd_min..]
-        .windows(4)
-        .rposition(|w| w == b"PK\x05\x06")
-        .map(|p| eocd_min + p)
-        .ok_or_else(|| "ZIP central directory missing".to_string())?;
-    if eocd_pos + 22 > zip.len() {
-        return Err("Truncated ZIP EOCD".to_string());
+            Err("Not a CRX or ZIP archive".to_string())
+        };
     }
-    let cd_size = u32::from_le_bytes([zip[eocd_pos + 12], zip[eocd_pos + 13], zip[eocd_pos + 14], zip[eocd_pos + 15]]) as usize;
-    let cd_off = u32::from_le_bytes([zip[eocd_pos + 16], zip[eocd_pos + 17], zip[eocd_pos + 18], zip[eocd_pos + 19]]) as usize;
-    let cd_end = cd_off.checked_add(cd_size).filter(|&end| end <= zip.len()).ok_or_else(|| "Invalid ZIP central directory bounds".to_string())?;
+    let start = match u32_at(data, 4)? {
+        3 => 12usize.saturating_add(u32_at(data, 8)? as usize),
+        2 => 16usize
+            .saturating_add(u32_at(data, 8)? as usize)
+            .saturating_add(u32_at(data, 12)? as usize),
+        other => return Err(format!("Unsupported CRX version: {other}")),
+    };
+    data.get(start..)
+        .ok_or_else(|| "Truncated CRX archive".to_string())
+}
 
-    let mut pos = cd_off;
-    while pos + 46 <= cd_end {
-        if &zip[pos..pos + 4] != b"PK\x01\x02" {
-            break;
+fn decode_name(raw: &[u8], flags: u16) -> Result<String, String> {
+    if flags & FLAG_UTF8 != 0 {
+        return String::from_utf8(raw.to_vec())
+            .map_err(|_| "Archive entry name is not valid UTF-8".to_string());
+    }
+    // Many tools write UTF-8 without setting the flag, so try that before CP437.
+    if let Ok(name) = std::str::from_utf8(raw) {
+        return Ok(name.to_string());
+    }
+    let high: Vec<char> = CP437_HIGH.chars().collect();
+    Ok(raw
+        .iter()
+        .map(|&b| {
+            if b < 0x80 {
+                char::from(b)
+            } else {
+                high[usize::from(b - 0x80)]
+            }
+        })
+        .collect())
+}
+
+/// Reads the central directory, failing unless every declared entry is intact.
+fn read_entries(zip: &[u8]) -> Result<Vec<Entry<'_>>, String> {
+    let search_from = zip.len().saturating_sub(END_LEN + usize::from(u16::MAX));
+    let end = zip[search_from..]
+        .windows(4)
+        .rposition(|w| w == END_SIG)
+        .map(|p| search_from + p)
+        .ok_or_else(|| "ZIP central directory missing".to_string())?;
+    if end + END_LEN > zip.len() {
+        return Err("Truncated ZIP end record".to_string());
+    }
+    let count = u16_at(zip, end + 10)?;
+    let cd_size = u32_at(zip, end + 12)?;
+    let cd_off = u32_at(zip, end + 16)?;
+    if count == u16::MAX || cd_off == u32::MAX {
+        return Err("ZIP64 archives are not supported".to_string());
+    }
+    let cd_end = (cd_off as usize)
+        .checked_add(cd_size as usize)
+        .filter(|&e| e <= zip.len())
+        .ok_or_else(|| "Invalid ZIP central directory bounds".to_string())?;
+
+    let mut entries = Vec::with_capacity(usize::from(count));
+    let mut pos = cd_off as usize;
+    for _ in 0..count {
+        if pos + 46 > cd_end || &zip[pos..pos + 4] != CENTRAL_SIG {
+            return Err("Corrupt ZIP central directory".to_string());
         }
-        let method = u16::from_le_bytes([zip[pos + 10], zip[pos + 11]]);
-        let comp_size = u32::from_le_bytes([zip[pos + 20], zip[pos + 21], zip[pos + 22], zip[pos + 23]]) as usize;
-        let name_len = u16::from_le_bytes([zip[pos + 28], zip[pos + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([zip[pos + 30], zip[pos + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([zip[pos + 32], zip[pos + 33]]) as usize;
-        let local_off = u32::from_le_bytes([zip[pos + 42], zip[pos + 43], zip[pos + 44], zip[pos + 45]]) as usize;
-        let name_start = pos + 46;
-        let next_pos = name_start + name_len + extra_len + comment_len;
-        if next_pos > cd_end {
+        let flags = u16_at(zip, pos + 8)?;
+        let name_len = usize::from(u16_at(zip, pos + 28)?);
+        let next = pos
+            + 46
+            + name_len
+            + usize::from(u16_at(zip, pos + 30)?)
+            + usize::from(u16_at(zip, pos + 32)?);
+        if next > cd_end {
             return Err("Truncated ZIP entry".to_string());
         }
-        let raw_name = std::str::from_utf8(&zip[name_start..name_start + name_len]).unwrap_or("");
-        pos = next_pos;
 
-        if raw_name.is_empty() || raw_name.ends_with('/') {
-            continue;
-        }
-        let rel = Path::new(raw_name);
-        if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))) {
-            continue;
-        }
-        if local_off + 30 > zip.len() || &zip[local_off..local_off + 4] != b"PK\x03\x04" {
+        let local = u32_at(zip, pos + 42)? as usize;
+        if zip.get(local..local.saturating_add(4)) != Some(LOCAL_SIG) {
             return Err("Invalid local ZIP header".to_string());
         }
-        let l_name_len = u16::from_le_bytes([zip[local_off + 26], zip[local_off + 27]]) as usize;
-        let l_extra_len = u16::from_le_bytes([zip[local_off + 28], zip[local_off + 29]]) as usize;
-        let data_start = local_off + 30 + l_name_len + l_extra_len;
-        let data_end = data_start.checked_add(comp_size).filter(|&e| e <= zip.len()).ok_or_else(|| "Invalid ZIP payload bounds".to_string())?;
-        let payload = &zip[data_start..data_end];
+        let data_start = local
+            + 30
+            + usize::from(u16_at(zip, local + 26)?)
+            + usize::from(u16_at(zip, local + 28)?);
+        let compressed = data_start
+            .checked_add(u32_at(zip, pos + 20)? as usize)
+            .and_then(|data_end| zip.get(data_start..data_end))
+            .ok_or_else(|| "Invalid ZIP payload bounds".to_string())?;
 
-        let out_bytes = match method {
-            0 => payload.to_vec(),
-            8 => {
-                let dec = flate2::read::DeflateDecoder::new(payload);
-                let mut buf = Vec::new();
-                dec.take(32 * 1024 * 1024)
-                    .read_to_end(&mut buf)
-                    .map_err(|e| format!("Deflate unpack error: {e}"))?;
-                buf
-            }
-            _ => return Err(format!("Unsupported ZIP compression method: {method}")),
+        entries.push(Entry {
+            name: decode_name(&zip[pos + 46..pos + 46 + name_len], flags)?,
+            flags,
+            method: u16_at(zip, pos + 10)?,
+            crc: u32_at(zip, pos + 16)?,
+            compressed,
+            size: u64::from(u32_at(zip, pos + 24)?),
+        });
+        pos = next;
+    }
+    if pos != cd_end {
+        return Err("ZIP entry count does not match its directory".to_string());
+    }
+    Ok(entries)
+}
+
+/// Converts an entry name into a safe relative path, or `None` for a directory entry.
+fn relative_path(name: &str) -> Result<Option<String>, String> {
+    let name = name.replace('\\', "/");
+    if name.ends_with('/') {
+        return Ok(None);
+    }
+    let unsafe_name = || format!("Unsafe file name in archive: {name}");
+    let mut parts = Vec::new();
+    for (index, part) in name.split('/').enumerate() {
+        match part {
+            "." => continue,
+            "" if index > 0 => continue,
+            "" | ".." => return Err(unsafe_name()),
+            _ => {}
+        }
+        let stem = part.split('.').next().unwrap_or("").to_ascii_lowercase();
+        let reserved = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+            || (stem.len() == 4
+                && (stem.starts_with("com") || stem.starts_with("lpt"))
+                && stem.ends_with(|c: char| c.is_ascii_digit()));
+        if reserved || part.contains(':') || part.ends_with('.') || part.ends_with(' ') {
+            return Err(unsafe_name());
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return Err(unsafe_name());
+    }
+    Ok(Some(parts.join("/")))
+}
+
+fn extract(entry: &Entry<'_>) -> Result<Vec<u8>, String> {
+    let name = &entry.name;
+    if entry.flags & FLAG_ENCRYPTED != 0 {
+        return Err(format!("Encrypted files are not supported: {name}"));
+    }
+    if entry.size > MAX_ENTRY_BYTES {
+        return Err(format!("File is too large: {name}"));
+    }
+    let bytes = match entry.method {
+        0 => entry.compressed.to_vec(),
+        8 => {
+            let mut buf = Vec::new();
+            flate2::read::DeflateDecoder::new(entry.compressed)
+                .take(entry.size + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("Deflate unpack error in {name}: {e}"))?;
+            buf
+        }
+        other => return Err(format!("Unsupported ZIP compression method: {other}")),
+    };
+    if bytes.len() as u64 != entry.size {
+        return Err(format!("Wrong unpacked size for {name}"));
+    }
+    let mut crc = flate2::Crc::new();
+    crc.update(&bytes);
+    if crc.sum() != entry.crc {
+        return Err(format!("Checksum mismatch for {name}"));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn unpack_crx_zip_to_dir(crx: &[u8], dest_dir: &Path) -> Result<(), String> {
+    let entries = read_entries(zip_payload(crx)?)?;
+    if entries.iter().map(|e| e.size).sum::<u64>() > MAX_TOTAL_BYTES {
+        return Err("Extension is too large when unpacked".to_string());
+    }
+
+    // Windows file names are case-insensitive, so compare them that way.
+    let mut written = HashSet::new();
+    for entry in &entries {
+        let Some(rel) = relative_path(&entry.name)? else {
+            continue;
         };
-        let out_path = dest_dir.join(rel);
+        if !written.insert(rel.to_lowercase()) {
+            return Err(format!("Duplicate file name in archive: {rel}"));
+        }
+        let bytes = extract(entry)?;
+        let out_path = dest_dir.join(&rel);
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Unpack mkdir error: {e}"))?;
         }
-        std::fs::write(&out_path, &out_bytes).map_err(|e| format!("Unpack write error: {e}"))?;
+        std::fs::write(&out_path, &bytes).map_err(|e| format!("Unpack write error: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    struct Item<'a> {
+        name: &'a [u8],
+        data: &'a [u8],
+        deflate: bool,
+    }
+
+    fn stored<'a>(name: &'a [u8], data: &'a [u8]) -> Item<'a> {
+        Item {
+            name,
+            data,
+            deflate: false,
+        }
+    }
+
+    fn build_zip(items: &[Item]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for item in items {
+            let body = if item.deflate {
+                let mut enc = flate2::write::DeflateEncoder::new(
+                    Vec::new(),
+                    flate2::Compression::default(),
+                );
+                enc.write_all(item.data).unwrap();
+                enc.finish().unwrap()
+            } else {
+                item.data.to_vec()
+            };
+            let mut crc = flate2::Crc::new();
+            crc.update(item.data);
+            let method: u16 = if item.deflate { 8 } else { 0 };
+
+            // Fields shared by the local and central headers.
+            let mut common = Vec::new();
+            common.extend_from_slice(&0u16.to_le_bytes()); // flags
+            common.extend_from_slice(&method.to_le_bytes());
+            common.extend_from_slice(&[0u8; 4]); // time, date
+            common.extend_from_slice(&crc.sum().to_le_bytes());
+            common.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            common.extend_from_slice(&(item.data.len() as u32).to_le_bytes());
+            common.extend_from_slice(&(item.name.len() as u16).to_le_bytes());
+
+            let offset = out.len() as u32;
+            out.extend_from_slice(LOCAL_SIG);
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&common);
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra
+            out.extend_from_slice(item.name);
+            out.extend_from_slice(&body);
+
+            central.extend_from_slice(CENTRAL_SIG);
+            central.extend_from_slice(&[20, 0, 20, 0]);
+            central.extend_from_slice(&common);
+            central.extend_from_slice(&[0u8; 12]); // extra, comment, disk, attributes
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(item.name);
+        }
+        let cd_off = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(END_SIG);
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&(items.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(items.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lumen_crx_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn unpack(tag: &str, data: &[u8]) -> (Result<(), String>, PathBuf) {
+        let dir = temp_dir(tag);
+        (unpack_crx_zip_to_dir(data, &dir), dir)
+    }
+
+    #[test]
+    fn unpacks_stored_and_deflated_files_behind_a_crx3_header() {
+        let zip = build_zip(&[
+            stored(b"manifest.json", b"{}"),
+            Item {
+                name: b"js/background.js",
+                data: b"console.log(1);",
+                deflate: true,
+            },
+        ]);
+        let mut crx = b"Cr24".to_vec();
+        crx.extend_from_slice(&3u32.to_le_bytes());
+        crx.extend_from_slice(&5u32.to_le_bytes());
+        crx.extend_from_slice(b"PK\x03\x04x"); // header bytes must not be taken for the ZIP
+        crx.extend_from_slice(&zip);
+
+        let (res, dir) = unpack("happy", &crx);
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            std::fs::read(dir.join("js/background.js")).unwrap(),
+            b"console.log(1);"
+        );
+    }
+
+    #[test]
+    fn rejects_a_corrupt_central_directory() {
+        let mut zip = build_zip(&[stored(b"manifest.json", b"{}"), stored(b"a.js", b"x")]);
+        let second = zip
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == CENTRAL_SIG)
+            .map(|(i, _)| i)
+            .nth(1)
+            .unwrap();
+        zip[second] = 0;
+        assert!(unpack("corrupt", &zip).0.is_err());
+    }
+
+    #[test]
+    fn rejects_altered_contents() {
+        let mut zip = build_zip(&[stored(b"a.js", b"hello")]);
+        let at = zip.windows(5).position(|w| w == b"hello").unwrap();
+        zip[at] = b'j';
+        assert!(unpack("crc", &zip).0.is_err());
+    }
+
+    #[test]
+    fn rejects_a_file_over_the_size_limit() {
+        let big = vec![b'a'; MAX_ENTRY_BYTES as usize + 1];
+        let zip = build_zip(&[Item {
+            name: b"big.js",
+            data: &big,
+            deflate: true,
+        }]);
+        let (res, dir) = unpack("big", &zip);
+        assert!(res.is_err());
+        assert!(!dir.join("big.js").exists());
+    }
+
+    #[test]
+    fn keeps_files_with_cp437_names() {
+        let zip = build_zip(&[stored(b"caf\x82.js", b"x")]);
+        let (res, dir) = unpack("cp437", &zip);
+        assert_eq!(res, Ok(()));
+        assert!(dir.join("café.js").is_file());
+    }
+
+    #[test]
+    fn accepts_backslash_directory_entries() {
+        let zip = build_zip(&[stored(b"icons\\", b""), stored(b"icons\\a.png", b"x")]);
+        let (res, dir) = unpack("backslash", &zip);
+        assert_eq!(res, Ok(()));
+        assert!(dir.join("icons/a.png").is_file());
+    }
+
+    #[test]
+    fn rejects_case_colliding_names_and_unsafe_paths() {
+        let dup = build_zip(&[
+            stored(b"manifest.json", b"{}"),
+            stored(b"MANIFEST.JSON", b"{}"),
+        ]);
+        assert!(unpack("dup", &dup).0.is_err());
+
+        for (i, name) in [&b"../evil"[..], b"/root", b"a:stream", b"con.js", b"x. "]
+            .iter()
+            .enumerate()
+        {
+            let zip = build_zip(&[stored(name, b"x")]);
+            assert!(unpack(&format!("unsafe{i}"), &zip).0.is_err());
+        }
+    }
 }
