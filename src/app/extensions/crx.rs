@@ -324,10 +324,8 @@ mod tests {
         let mut central = Vec::new();
         for item in items {
             let body = if item.deflate {
-                let mut enc = flate2::write::DeflateEncoder::new(
-                    Vec::new(),
-                    flate2::Compression::default(),
-                );
+                let mut enc =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
                 enc.write_all(item.data).unwrap();
                 enc.finish().unwrap()
             } else {

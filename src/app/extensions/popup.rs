@@ -50,7 +50,11 @@ fn popup_of(manifest: &serde_json::Value) -> Option<(String, bool)> {
 fn entry(ext: &ExtensionInfo, folder: &Path) -> Option<Entry> {
     let raw = std::fs::read_to_string(folder.join("manifest.json")).ok()?;
     let (page, limited) = popup_of(&parse_manifest(&raw)?)?;
-    let name = if ext.name.is_empty() { &ext.id } else { &ext.name };
+    let name = if ext.name.is_empty() {
+        &ext.id
+    } else {
+        &ext.name
+    };
     let label = if limited {
         format!("{name}  (cannot read this page)")
     } else {
@@ -187,7 +191,8 @@ fn popup_bounds(window: &Window) -> Rect {
     let width = WIDTH.min(size.width);
     let height = HEIGHT.min((size.height - top - MARGIN).max(0.0));
     Rect {
-        position: tao::dpi::LogicalPosition::new((size.width - width - MARGIN).max(0.0), top).into(),
+        position: tao::dpi::LogicalPosition::new((size.width - width - MARGIN).max(0.0), top)
+            .into(),
         size: tao::dpi::LogicalSize::new(width, height).into(),
     }
 }

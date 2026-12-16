@@ -9,13 +9,14 @@ use super::super::ExtensionInfo;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2_13, ICoreWebView2BrowserExtension, ICoreWebView2BrowserExtensionList,
-    ICoreWebView2Profile7,
+    ICoreWebView2, ICoreWebView2_13, ICoreWebView2BrowserExtension,
+    ICoreWebView2BrowserExtensionList, ICoreWebView2Profile7,
 };
 use webview2_com::{
-    BrowserExtensionEnableCompletedHandler, FocusChangedEventHandler, WindowCloseRequestedEventHandler, BrowserExtensionRemoveCompletedHandler,
-    ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
-    WebMessageReceivedEventHandler, take_pwstr,
+    BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
+    FocusChangedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
+    ProfileGetBrowserExtensionsCompletedHandler, WebMessageReceivedEventHandler,
+    WindowCloseRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -112,7 +113,11 @@ pub(super) fn watch_popup(webview: &WebView, on_dismiss: Box<dyn Fn() + Send + S
         on_dismiss();
         Ok(())
     }));
-    let _ = unsafe { webview.webview().add_WindowCloseRequested(&close, &mut token) };
+    let _ = unsafe {
+        webview
+            .webview()
+            .add_WindowCloseRequested(&close, &mut token)
+    };
 }
 
 type Callback<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
@@ -161,7 +166,9 @@ pub(super) fn install_extension(
     let folder = folder_path.trim().trim_matches('"');
     let p = Path::new(folder);
     if !p.is_dir() || !p.join("manifest.json").is_file() {
-        on_done(Err("Folder must be an unpacked Edge/Chrome extension containing manifest.json".to_string()));
+        on_done(Err(
+            "Folder must be an unpacked Edge/Chrome extension containing manifest.json".to_string(),
+        ));
         return;
     }
     let Some(profile) = profile7_from_webview(webview) else {
@@ -261,24 +268,25 @@ fn mutate_extension_by_id(
     let target = target_id.trim().to_string();
     let cb = pending(on_done);
     let cb_handler = Arc::clone(&cb);
-    let list_handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
-        let matched = match (hr, list) {
-            (Err(e), _) => Err(format!("GetBrowserExtensions failed: {e}")),
-            (Ok(()), Some(list)) => read_extension_list(&list).and_then(|entries| {
-                entries
-                    .into_iter()
-                    .find(|(info, _)| info.id == target)
-                    .map(|(_, ext)| ext)
-                    .ok_or_else(|| "Extension not found".to_string())
-            }),
-            (Ok(()), None) => Err("Extension not found".to_string()),
-        };
-        match matched {
-            Ok(ext) => apply_action(&ext, &action, &cb_handler),
-            Err(err) => finish(&cb_handler, Err(err)),
-        }
-        Ok(())
-    }));
+    let list_handler =
+        ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+            let matched = match (hr, list) {
+                (Err(e), _) => Err(format!("GetBrowserExtensions failed: {e}")),
+                (Ok(()), Some(list)) => read_extension_list(&list).and_then(|entries| {
+                    entries
+                        .into_iter()
+                        .find(|(info, _)| info.id == target)
+                        .map(|(_, ext)| ext)
+                        .ok_or_else(|| "Extension not found".to_string())
+                }),
+                (Ok(()), None) => Err("Extension not found".to_string()),
+            };
+            match matched {
+                Ok(ext) => apply_action(&ext, &action, &cb_handler),
+                Err(err) => finish(&cb_handler, Err(err)),
+            }
+            Ok(())
+        }));
     if let Err(e) = unsafe { profile.GetBrowserExtensions(&list_handler) } {
         finish(&cb, Err(format!("GetBrowserExtensions failed: {e}")));
     }
@@ -314,10 +322,16 @@ mod tests {
 
     #[test]
     fn only_https_store_pages_may_request_installs() {
-        assert!(is_store_page("https://chromewebstore.google.com/detail/x/y"));
+        assert!(is_store_page(
+            "https://chromewebstore.google.com/detail/x/y"
+        ));
         assert!(is_store_page("https://microsoftedge.microsoft.com/addons"));
         assert!(!is_store_page("http://chromewebstore.google.com/"));
-        assert!(!is_store_page("https://chromewebstore.google.com.evil.example/"));
-        assert!(!is_store_page("https://evil.example/?https://chromewebstore.google.com"));
+        assert!(!is_store_page(
+            "https://chromewebstore.google.com.evil.example/"
+        ));
+        assert!(!is_store_page(
+            "https://evil.example/?https://chromewebstore.google.com"
+        ));
     }
 }

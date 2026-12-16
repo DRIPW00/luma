@@ -196,11 +196,17 @@ fn install_folder(req: &Request<Vec<u8>>, ctx: &ApiContext) -> Result<ApiRespons
     let parsed: InstallReq = read_body(req)?;
     let path = parsed.path.trim().trim_matches('"');
     if path.is_empty() || path.len() > MAX_PATH_CHARS || !Path::new(path).is_absolute() {
-        return Err(error_response(400, "Enter the full path of the extension folder"));
+        return Err(error_response(
+            400,
+            "Enter the full path of the extension folder",
+        ));
     }
     let source = PathBuf::from(path);
     if !source.join("manifest.json").is_file() {
-        return Err(error_response(400, "That folder does not contain manifest.json"));
+        return Err(error_response(
+            400,
+            "That folder does not contain manifest.json",
+        ));
     }
     let canonical = source
         .canonicalize()

@@ -71,7 +71,10 @@ pub(super) fn extension_launch_url(ext_id: &str) -> Option<String> {
         .join("manifest.json");
     let manifest = parse_manifest(&std::fs::read_to_string(manifest_path).ok()?)?;
     let page = launch_page(&manifest)?;
-    Some(format!("chrome-extension://{}/{page}", ext_id.to_ascii_lowercase()))
+    Some(format!(
+        "chrome-extension://{}/{page}",
+        ext_id.to_ascii_lowercase()
+    ))
 }
 
 pub(super) fn parse_manifest(raw: &str) -> Option<serde_json::Value> {
@@ -107,7 +110,8 @@ fn first_page(manifest: &serde_json::Value, pointers: &[&str]) -> Option<String>
 /// extension keeps its store ID instead of getting one based on its folder.
 fn add_manifest_key(dir: &Path, public_key: &[u8]) -> Result<(), String> {
     let path = dir.join("manifest.json");
-    let raw = std::fs::read_to_string(&path).map_err(|e| format!("Reading manifest failed: {e}"))?;
+    let raw =
+        std::fs::read_to_string(&path).map_err(|e| format!("Reading manifest failed: {e}"))?;
     let Some(mut manifest) = parse_manifest(&raw) else {
         // Chromium also allows comments in manifests; leave such a file as it is.
         return Ok(());
@@ -223,10 +227,15 @@ mod tests {
     fn extracts_edge_extension_id_from_url_or_bare_id() {
         assert_eq!(parsed(ID), Some((ID.to_string(), Store::Edge)));
         assert_eq!(
-            parsed("https://microsoftedge.microsoft.com/addons/detail/ublock-origin/ODFAFEPNKMBHCCPBEJGMIEHPCHACAEAK?hl=en-US"),
+            parsed(
+                "https://microsoftedge.microsoft.com/addons/detail/ublock-origin/ODFAFEPNKMBHCCPBEJGMIEHPCHACAEAK?hl=en-US"
+            ),
             Some(("odfafepnkmbhccpbejgmiehpchacaeak".to_string(), Store::Edge))
         );
-        assert_eq!(parsed("https://evil.example/detail/x/cjpalhdlnbpafiamejdnhcphjbkeiagm"), None);
+        assert_eq!(
+            parsed("https://evil.example/detail/x/cjpalhdlnbpafiamejdnhcphjbkeiagm"),
+            None
+        );
         assert_eq!(parsed("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), None);
     }
 
@@ -254,20 +263,31 @@ mod tests {
     #[test]
     fn options_and_popup_pages_skip_empty_and_unsafe_entries() {
         let manifest = |json: &str| parse_manifest(json).unwrap();
-        let both = manifest(r#"{"options_ui":{"page":""},"options_page":"o.html","action":{"default_popup":"/popup.html"}}"#);
+        let both = manifest(
+            r#"{"options_ui":{"page":""},"options_page":"o.html","action":{"default_popup":"/popup.html"}}"#,
+        );
         assert_eq!(launch_page(&both), Some("o.html".to_string()));
         assert_eq!(popup_page(&both), Some("popup.html".to_string()));
         assert_eq!(
             launch_page(&manifest("\u{feff}{\"options_page\":\"options..html\"}")),
             Some("options..html".to_string())
         );
-        assert_eq!(launch_page(&manifest(r#"{"options_page":"a/../../b.html"}"#)), None);
+        assert_eq!(
+            launch_page(&manifest(r#"{"options_page":"a/../../b.html"}"#)),
+            None
+        );
     }
 
     #[test]
     fn asks_the_stores_for_the_installed_runtime_version() {
-        assert_eq!(browser_version(Some("140.0.3485.66".into())), "140.0.3485.66");
-        assert_eq!(browser_version(Some("141.0.1.0 canary".into())), "141.0.1.0");
+        assert_eq!(
+            browser_version(Some("140.0.3485.66".into())),
+            "140.0.3485.66"
+        );
+        assert_eq!(
+            browser_version(Some("141.0.1.0 canary".into())),
+            "141.0.1.0"
+        );
         assert_eq!(browser_version(Some("1&x=y".into())), FALLBACK_VERSION);
         assert_eq!(browser_version(None), FALLBACK_VERSION);
     }
@@ -275,7 +295,11 @@ mod tests {
     #[test]
     fn rejects_oversized_and_non_package_downloads() {
         assert!(read_package(&b"PK\x03\x04rest"[..], 8).is_ok());
-        assert!(read_package(&b"PK\x03\x04rest!"[..], 8).unwrap_err().contains("larger"));
+        assert!(
+            read_package(&b"PK\x03\x04rest!"[..], 8)
+                .unwrap_err()
+                .contains("larger")
+        );
         assert!(read_package(&b"<html>PK\x03\x04"[..], 64).is_err());
     }
 }

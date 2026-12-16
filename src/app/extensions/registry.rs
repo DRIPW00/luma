@@ -107,7 +107,9 @@ impl Registry {
             std::fs::create_dir_all(parent).map_err(fail)?;
         }
         let bytes = serde_json::to_vec_pretty(&self.records).map_err(|e| e.to_string())?;
-        let staging = self.path.with_extension(format!("tmp.{}", std::process::id()));
+        let staging = self
+            .path
+            .with_extension(format!("tmp.{}", std::process::id()));
         std::fs::write(&staging, bytes).map_err(fail)?;
         std::fs::rename(&staging, &self.path).map_err(fail)
     }
@@ -239,7 +241,9 @@ mod tests {
         assert!(failed.is_err());
         assert!(first.folder.join("manifest.json").is_file());
         assert_eq!(
-            std::fs::read_dir(first.folder.parent().unwrap()).unwrap().count(),
+            std::fs::read_dir(first.folder.parent().unwrap())
+                .unwrap()
+                .count(),
             1
         );
     }
@@ -278,7 +282,8 @@ mod tests {
         discard_all_versions(&prepared.folder);
         assert!(users.join("manifest.json").is_file());
 
-        let installed = prepare(&root, Origin::Store("abc".into()), 1, |d| manifest(d, "1")).unwrap();
+        let installed =
+            prepare(&root, Origin::Store("abc".into()), 1, |d| manifest(d, "1")).unwrap();
         discard_all_versions(&installed.folder);
         assert!(!installed.folder.exists());
     }

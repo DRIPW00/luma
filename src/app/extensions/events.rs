@@ -12,7 +12,8 @@ use wry::WebView;
 
 type ListCallback = Box<dyn FnOnce(Result<Vec<ExtensionInfo>, String>) + Send>;
 
-const NO_PAGE: &str = "No loaded page in this profile to apply the change to. Open one and try again.";
+const NO_PAGE: &str =
+    "No loaded page in this profile to apply the change to. Open one and try again.";
 
 /// Handles one [`ExtensionEvent`] on the UI thread. `tabs` are the active profile's.
 pub(in crate::app) fn handle(
@@ -27,7 +28,13 @@ pub(in crate::app) fn handle(
             let p = env.proxy.clone();
             let pid = profile_id.clone();
             let done: ListCallback = Box::new(move |result| {
-                send(&p, ExtensionEvent::Updated { profile_id: pid, result });
+                send(
+                    &p,
+                    ExtensionEvent::Updated {
+                        profile_id: pid,
+                        result,
+                    },
+                );
             });
             match webview_of(&profile_id) {
                 Some(wv) => platform.list_extensions(wv, done),
@@ -38,7 +45,13 @@ pub(in crate::app) fn handle(
             let p = env.proxy.clone();
             let pid = profile_id.clone();
             let done: ListCallback = Box::new(move |result| {
-                send(&p, ExtensionEvent::MenuReady { profile_id: pid, result });
+                send(
+                    &p,
+                    ExtensionEvent::MenuReady {
+                        profile_id: pid,
+                        result,
+                    },
+                );
             });
             match webview_of(&profile_id) {
                 Some(wv) => platform.list_extensions(wv, done),
